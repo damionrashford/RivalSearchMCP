@@ -6,15 +6,17 @@
 ![FastMCP](https://img.shields.io/badge/FastMCP-3.2+-green?style=for-the-badge)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-Connect-blue?logo=linkedin&style=for-the-badge)](https://www.linkedin.com/in/damion-rashford)
 
-![GitHub Stars](https://img.shields.io/github/stars/damionrashford/RivalSearchMCP?style=social)
-![GitHub Forks](https://img.shields.io/github/forks/damionrashford/RivalSearchMCP?style=social)
-![GitHub Issues](https://img.shields.io/github/issues/damionrashford/RivalSearchMCP?style=social)
-![Last Commit](https://img.shields.io/github/last-commit/damionrashford/RivalSearchMCP?style=social)
+[![GitHub Stars](https://img.shields.io/github/stars/damionrashford/RivalSearchMCP?style=social)](https://github.com/damionrashford/RivalSearchMCP/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/damionrashford/RivalSearchMCP?style=social)](https://github.com/damionrashford/RivalSearchMCP/fork)
+[![GitHub Issues](https://img.shields.io/github/issues/damionrashford/RivalSearchMCP?style=social)](https://github.com/damionrashford/RivalSearchMCP/issues)
+[![Last Commit](https://img.shields.io/github/last-commit/damionrashford/RivalSearchMCP?style=social)](https://github.com/damionrashford/RivalSearchMCP/commits/main)
 ![Visitor Count](https://visitor-badge.laobi.icu/badge?page_id=damionrashford.RivalSearchMCP)
 
 **Deterministic research MCP server — web + social + academic + news + code + docs, all in one place. No API keys, no in-server LLM, structured outputs for agent chaining.**
 
 > 🆓 **100% Free & Open Source** — No API keys or subscriptions for core tools. The hosted server includes fair-use rate limiting.
+
+> ⭐ **Find it useful? [Star the repo](https://github.com/damionrashford/RivalSearchMCP)** — it's free, takes one click, and helps other developers discover RivalSearchMCP.
 
 ## What It Does
 
@@ -381,8 +383,15 @@ Found a bug, have a feature request, or want to share how you're using RivalSear
 
 This is an open source project under the **MIT License**. If you use RivalSearchMCP, please credit it by linking back to [RivalSearchMCP](https://github.com/damionrashford/RivalSearchMCP). See [LICENSE](LICENSE) file for details.
 
-## ⭐ Like this project? Give it a star!
+## ⭐ Support the project
 
-If you find RivalSearchMCP useful, please consider giving it a star. It helps others discover the project and motivates continued development!
+RivalSearchMCP is free and built in the open. If it's saved you time or found you something your other tools missed, the best way to say thanks is a star:
 
-[![Star this repo](https://img.shields.io/github/stars/damionrashford/RivalSearchMCP?style=social)](https://github.com/damionrashford/RivalSearchMCP)
+1. Go to the **[RivalSearchMCP repo](https://github.com/damionrashford/RivalSearchMCP)**
+2. Click **⭐ Star** in the top-right corner
+
+Stars help other developers find the project, show which tools are worth maintaining, and keep development going. Sharing it with a teammate or on social media helps too.
+
+[![Star this repo](https://img.shields.io/github/stars/damionrashford/RivalSearchMCP?style=for-the-badge&logo=github&label=Star%20RivalSearchMCP&color=yellow)](https://github.com/damionrashford/RivalSearchMCP)
+
+[![Star History Chart](https://api.star-history.com/svg?repos=damionrashford/RivalSearchMCP&type=Date)](https://star-history.com/#damionrashford/RivalSearchMCP&Date)
