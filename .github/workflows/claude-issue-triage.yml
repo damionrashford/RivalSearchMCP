@@ -12,7 +12,7 @@ jobs:
   triage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 1
 
@@ -20,9 +20,15 @@ jobs:
         # Pinned to a v1 SHA (instead of the floating @v1 tag) so a future
         # compromise of the action repo can't silently change behavior
         # under our oauth token. Bump the SHA when intentionally upgrading.
-        uses: anthropics/claude-code-action@99ca333651aa9a8becc279065fad21c4ef1c4494 # v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Issues are opened by people without write access to the repo.
+          # The action refuses to run for them unless both inputs below
+          # are set. This job's token can read the repo and write issues,
+          # nothing else.
+          allowed_non_write_users: "*"
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           prompt: |
             A new issue was just opened in this repository.
 
