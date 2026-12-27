@@ -1,40 +1,123 @@
 """
 Social search tools for FastMCP server.
 
-Searches Reddit, Hacker News, Dev.to, Product Hunt, Medium, Stack Overflow,
-Bluesky, Lobste.rs, and Lemmy without authentication.
+Searches Hacker News, Stack Overflow, Bluesky and Lobste.rs by default, and
+Dev.to and an archive of Reddit when asked, without authentication.
 """
 
 import asyncio
-from typing import List, Literal, Optional
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import Field
 
+from rival_search_mcp.core.quality import assess_results, summarize_quality
 from rival_search_mcp.core.social import (
     BlueskySearch,
     DevToSearch,
     HackerNewsSearch,
-    LemmySearch,
     LobstersSearch,
-    MediumSearch,
-    ProductHuntSearch,
     RedditSearch,
     StackOverflowSearch,
 )
+from rival_search_mcp.core.social.errors import SourceFailed, failure_reason
 from rival_search_mcp.logging.logger import logger
+from rival_search_mcp.tools.limits import ARCHIVE_SOURCE_TIMEOUT_SECONDS, TOOL_TIMEOUT_SECONDS
 from rival_search_mcp.utils.markdown_formatter import format_social_media_markdown
 
 Platform = Literal[
     "reddit",
     "hackernews",
     "devto",
-    "producthunt",
-    "medium",
     "stackoverflow",
     "bluesky",
     "lobsters",
-    "lemmy",
 ]
+
+
+_DEFAULT_PLATFORMS: list[Platform] = ["hackernews", "stackoverflow", "bluesky", "lobsters"]
+
+Query = Annotated[str, Field(description="What to search for", min_length=1, max_length=500)]
+Platforms = Annotated[
+    list[Platform] | None,
+    Field(
+        description="Platforms to search in parallel. Default: hackernews, "
+        "stackoverflow, bluesky, lobsters. devto and reddit are searched only "
+        f"when asked for; asking for reddit can add up to {ARCHIVE_SOURCE_TIMEOUT_SECONDS} seconds",
+        min_length=1,
+    ),
+]
+PerPlatform = Annotated[int, Field(description="Maximum results per platform", ge=1, le=50)]
+PerPlatformOverride = Annotated[
+    int,
+    Field(
+        description="When above 0, replaces max_results_per_platform (still per platform)",
+        ge=0,
+        le=50,
+    ),
+]
+Subreddit = Annotated[
+    str,
+    Field(
+        description="Subreddit to search, without 'r/'; 'all' does not restrict the "
+        "search to one",
+        max_length=50,
+        pattern=r"^[A-Za-z0-9_]+$",
+    ),
+]
+TimeFilter = Annotated[
+    Literal["all", "day", "week", "month", "year"],
+    Field(
+        description="Filters Reddit's archive by post date; applies to Reddit only. "
+        "The archive is weeks to months behind, so recent windows (day, week, month) "
+        "usually return nothing"
+    ),
+]
+StackSite = Annotated[
+    str,
+    Field(
+        description="Stack Exchange site id (stackoverflow, serverfault, askubuntu, "
+        "superuser, ...)",
+        max_length=60,
+        pattern=r"^[A-Za-z0-9.-]+$",
+    ),
+]
+
+
+def _report(names: list[str], outputs: list[Any], limit: int) -> dict[str, Any]:
+    """Each platform's scored results, or why it could not be searched.
+
+    Raises ToolError when none could be searched.
+    """
+    results: dict[str, Any] = {}
+    union: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for name, output in zip(names, outputs, strict=True):
+        if isinstance(output, BaseException):
+            if not isinstance(output, SourceFailed):
+                logger.error("%s failed unexpectedly", name, exc_info=output)
+            reason = failure_reason(output)
+            failures.append(f"{name}: {reason}")
+            results[name] = {"status": "failed", "reason": reason, "count": 0, "results": []}
+            continue
+        items = assess_results(output[:limit], skip_bad_urls=True)
+        union.extend(items)
+        results[name] = {
+            "status": "success" if items else "no_results",
+            "count": len(items),
+            "results": items,
+        }
+
+    if len(failures) == len(names):
+        raise ToolError(
+            "social_search could not search any requested platform. "
+            + "; ".join(failures)
+            + ". Try again later or choose other platforms."
+        )
+    if union:
+        results["_confidence"] = summarize_quality(union)
+    return results
 
 
 def register_social_media_tools(mcp: FastMCP):
@@ -43,12 +126,9 @@ def register_social_media_tools(mcp: FastMCP):
     reddit_search = RedditSearch()
     hn_search = HackerNewsSearch()
     devto_search = DevToSearch()
-    producthunt_search = ProductHuntSearch()
-    medium_search = MediumSearch()
     stackoverflow_search = StackOverflowSearch()
     bluesky_search = BlueskySearch()
     lobsters_search = LobstersSearch()
-    # Lemmy is instantiated per-call so callers can pick an instance.
 
     @mcp.tool(
         annotations={
@@ -58,113 +138,56 @@ def register_social_media_tools(mcp: FastMCP):
             "destructiveHint": False,
             "idempotentHint": False,
         },
-        timeout=90.0,
+        timeout=TOOL_TIMEOUT_SECONDS,
     )
     async def social_search(
-        query: str,
-        platforms: Optional[List[Platform]] = None,
-        max_results_per_platform: int = 10,
-        max_results: int = 0,
-        reddit_subreddit: str = "all",
-        time_filter: str = "all",
-        stackoverflow_site: str = "stackoverflow",
-        lemmy_instance: str = "lemmy.world",
+        query: Query,
+        platforms: Platforms = None,
+        max_results_per_platform: PerPlatform = 10,
+        max_results: PerPlatformOverride = 0,
+        reddit_subreddit: Subreddit = "all",
+        time_filter: TimeFilter = "all",
+        stackoverflow_site: StackSite = "stackoverflow",
     ) -> str:
         """
         Search across social platforms and communities for discussions and content.
 
-        Supported platforms (no authentication required):
-          - reddit        Reddit (JSON API)
+        Searched by default (no authentication required):
           - hackernews    Hacker News (Algolia-powered full-text search)
-          - devto         Dev.to (tag lookup + recent-articles filter)
-          - producthunt   Product Hunt (RSS feed + client-side filter)
-          - medium        Medium (tag/topic RSS feeds + HTML fallback)
           - stackoverflow Stack Exchange (defaults to stackoverflow.com)
           - bluesky       Bluesky public posts (AT Protocol)
-          - lobsters      Lobste.rs (HTML search + hot-feed fallback)
-          - lemmy         Lemmy federated posts (default instance: lemmy.world)
+          - lobsters      Lobste.rs (HTML search)
 
-        Args:
-            query: Search query
-            platforms: Platforms to query in parallel (see list above)
-            max_results_per_platform: Max results per platform (default: 10)
-            max_results: Alias overriding max_results_per_platform when > 0
-            reddit_subreddit: Reddit subreddit ("all" for site-wide)
-            time_filter: Reddit time filter (all, day, week, month, year)
-            stackoverflow_site: Stack Exchange site id (stackoverflow,
-                serverfault, askubuntu, superuser, etc.)
-            lemmy_instance: Lemmy instance to query against (default lemmy.world)
+        Searched only when asked for in `platforms`:
+          - devto         Dev.to articles containing every word of the query
+          - reddit        Reddit posts come from a public archive of Reddit
+                          (PullPush), because Reddit does not serve
+                          unauthenticated clients; the archive is typically
+                          weeks to months behind, so this finds past
+                          discussion, not current threads; scores and comment
+                          counts are as recorded by the archive
+
+        A platform that could not be searched is listed under "Source notes";
+        the call fails when none of the requested platforms could be searched.
         """
-        try:
-            if platforms is None:
-                platforms = ["reddit", "hackernews", "stackoverflow", "bluesky"]
-            limit = max_results if max_results > 0 else max_results_per_platform
-            logger.info(f"Social search for: {query} on {platforms}")
+        limit = max_results if max_results > 0 else max_results_per_platform
+        names = list(dict.fromkeys(platforms or _DEFAULT_PLATFORMS))
+        logger.info("Social search for: %s on %s", query, names)
 
-            tasks = {}
-            if "reddit" in platforms:
-                tasks["reddit"] = reddit_search.search(
-                    query=query,
-                    subreddit=reddit_subreddit,
-                    limit=limit,
-                    time_filter=time_filter,
-                )
-            if "hackernews" in platforms:
-                tasks["hackernews"] = hn_search.search(query=query, limit=limit)
-            if "devto" in platforms:
-                tasks["devto"] = devto_search.search(query=query, per_page=limit)
-            if "producthunt" in platforms:
-                tasks["producthunt"] = producthunt_search.search(query=query, limit=limit)
-            if "medium" in platforms:
-                tasks["medium"] = medium_search.search(query=query, limit=limit)
-            if "stackoverflow" in platforms:
-                tasks["stackoverflow"] = stackoverflow_search.search(
-                    query=query, site=stackoverflow_site, limit=limit
-                )
-            if "bluesky" in platforms:
-                tasks["bluesky"] = bluesky_search.search(query=query, limit=limit)
-            if "lobsters" in platforms:
-                tasks["lobsters"] = lobsters_search.search(query=query, limit=limit)
-            if "lemmy" in platforms:
-                tasks["lemmy"] = LemmySearch(instance=lemmy_instance).search(
-                    query=query, limit=limit
-                )
+        searches = {
+            "reddit": lambda: reddit_search.search(
+                query=query, subreddit=reddit_subreddit, limit=limit, time_filter=time_filter
+            ),
+            "hackernews": lambda: hn_search.search(query=query, limit=limit),
+            "devto": lambda: devto_search.search(query=query, per_page=limit),
+            "stackoverflow": lambda: stackoverflow_search.search(
+                query=query, site=stackoverflow_site, limit=limit
+            ),
+            "bluesky": lambda: bluesky_search.search(query=query, limit=limit),
+            "lobsters": lambda: lobsters_search.search(query=query, limit=limit),
+        }
+        outputs = await asyncio.gather(
+            *(searches[name]() for name in names), return_exceptions=True
+        )
 
-            # Run all platform queries concurrently - each already handles
-            # its own failures internally and returns [] on error, so
-            # gathering them won't propagate a single failure.
-            names = list(tasks.keys())
-            outputs = await asyncio.gather(*tasks.values(), return_exceptions=True)
-
-            # Auto-attach quality scores per platform + aggregate confidence
-            try:
-                from rival_search_mcp.core.quality import assess_results, summarize_quality
-            except Exception as _qe:
-                logger.warning("social_search quality scoring unavailable: %s", _qe)
-                assess_results = None
-                summarize_quality = None
-
-            results = {}
-            union: List = []
-            for name, output in zip(names, outputs):
-                if isinstance(output, Exception):
-                    logger.warning("Platform %s raised unexpectedly: %s", name, output)
-                    items: List = []
-                else:
-                    items = output or []
-                if assess_results and items:
-                    items = assess_results(items)
-                    union.extend(items)
-                results[name] = {
-                    "status": "success" if items else "no_results",
-                    "count": len(items),
-                    "results": items,
-                }
-            if summarize_quality and union:
-                results["_confidence"] = summarize_quality(union)
-
-            return format_social_media_markdown(query, results)
-
-        except Exception as e:
-            logger.error(f"Social search failed: {e}")
-            return f"# 💬 Social Search Results\n\n❌ **Error:** {str(e)}"
+        return format_social_media_markdown(query, _report(names, outputs, limit))

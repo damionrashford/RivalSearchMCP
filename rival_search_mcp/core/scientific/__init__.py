@@ -6,5 +6,5 @@ Callers use the two orchestrators directly:
 - `DatasetDiscoveryOrchestrator` from `.datasets.orchestrator` (datasets)
 
 Both are wired into the `scientific_research` MCP tool in
-`src/tools/scientific.py`.
+`rival_search_mcp/tools/scientific.py`.
 """

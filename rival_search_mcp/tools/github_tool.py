@@ -3,13 +3,19 @@ GitHub repository search tools for FastMCP server.
 Searches public GitHub repositories without authentication.
 """
 
-from typing import Optional
+from typing import Annotated, Literal
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import Field
 
 from rival_search_mcp.core.github_api import GitHubSearch
+from rival_search_mcp.core.quality import assess_results
 from rival_search_mcp.logging.logger import logger
+from rival_search_mcp.tools.limits import TOOL_TIMEOUT_SECONDS
 from rival_search_mcp.utils.markdown_formatter import format_github_markdown
+
+_README_PREVIEW_CHARS = 1000
 
 
 def register_github_tools(mcp: FastMCP):
@@ -25,56 +31,65 @@ def register_github_tools(mcp: FastMCP):
             "destructiveHint": False,
             "idempotentHint": True,
         },
-        timeout=45.0,
+        timeout=TOOL_TIMEOUT_SECONDS,
     )
     async def github_search(
-        query: str,
-        language: Optional[str] = None,
-        sort: str = "stars",
-        max_results: int = 10,
-        include_readme: bool = False,
+        query: Annotated[
+            str, Field(description='Search query, e.g. "web framework" or "machine learning"')
+        ],
+        language: Annotated[
+            str | None,
+            Field(description='Programming language, e.g. "Python" or "Jupyter Notebook"'),
+        ] = None,
+        sort: Annotated[
+            Literal["stars", "forks", "updated"], Field(description="Sort order, highest first")
+        ] = "stars",
+        max_results: Annotated[
+            int, Field(description="Maximum repositories to return", ge=1, le=30)
+        ] = 10,
+        include_readme: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Also fetch the README of the top result only (one more request "
+                    "against the rate limit)"
+                )
+            ),
+        ] = False,
     ) -> str:
         """
         Search GitHub repositories without authentication.
 
         Searches public GitHub repositories using the public API.
-        No authentication token required.
-
-        Args:
-            query: Search query (e.g., "web framework", "machine learning")
-            language: Filter by programming language (e.g., "Python", "TypeScript")
-            sort: Sort by (stars, forks, updated)
-            max_results: Maximum results to return (default: 10)
-            include_readme: Whether to fetch README content (slower)
+        No authentication token required. `include_readme` fetches the README of
+        the top result only.
         """
-        try:
-            logger.info(f"GitHub search for: {query}")
+        logger.info("GitHub search for: %s", query)
 
-            repositories = await github_api.search_repositories(
-                query=query, language=language, sort=sort, per_page=max_results
+        repositories = await github_api.search_repositories(
+            query=query, language=language, sort=sort, per_page=max_results
+        )
+        if not repositories:
+            raise ToolError(
+                f"github_search found no repositories for {query!r}. "
+                "Try fewer words or drop the `language` filter."
             )
 
-            # Optionally fetch README for top result
-            if include_readme and repositories:
-                top_repo = repositories[0]
-                owner, repo_name = top_repo["name"].split("/")
-                readme = await github_api.get_readme(owner, repo_name)
-                if readme:
-                    top_repo["readme"] = readme[:1000]  # First 1000 chars
-
-            # Auto-attach quality scores so callers get a trust signal.
+        # Optionally fetch README for top result
+        readme_note = ""
+        if include_readme:
+            top_repo = repositories[0]
+            owner, repo_name = top_repo["name"].split("/")
             try:
-                from rival_search_mcp.core.quality import assess_results
+                readme = await github_api.get_readme(owner, repo_name)
+            except ToolError as e:
+                # The search itself succeeded; keep it and say why the README is missing.
+                top_repo["readme_error"] = str(e)
+                # The formatter does not render `readme_error`.
+                readme_note = f"\n\n**README of {top_repo['name']} not included:** {e}"
+            else:
+                if readme:
+                    top_repo["readme"] = readme[:_README_PREVIEW_CHARS]
 
-                for repo in repositories:
-                    if "url" not in repo and "html_url" in repo:
-                        repo["url"] = repo["html_url"]
-                repositories = assess_results(repositories)
-            except Exception as e:
-                logger.warning("github_search quality scoring failed: %s", e)
-
-            return format_github_markdown(query, repositories)
-
-        except Exception as e:
-            logger.error(f"GitHub search failed: {e}")
-            return f"# 🐙 GitHub Repository Search\n\n❌ **Error:** {str(e)}"
+        report = format_github_markdown(query, assess_results(repositories, skip_bad_urls=True))
+        return report + readme_note

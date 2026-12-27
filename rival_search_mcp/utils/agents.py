@@ -4,10 +4,9 @@ Handles user agent generation and selection for web requests.
 """
 
 import random
-from typing import List
 
 
-def get_enhanced_ua_list() -> List[str]:
+def get_enhanced_ua_list() -> list[str]:
     """Get enhanced user agent list with realistic agents."""
     return [
         # Modern Chrome agents
@@ -41,14 +40,3 @@ def get_enhanced_ua_list() -> List[str]:
 def get_random_user_agent() -> str:
     """Get a random user agent from the enhanced list."""
     return random.choice(get_enhanced_ua_list())
-
-
-def get_lynx_user_agent() -> str:
-    """Generate a Lynx-style user agent for specialized scraping."""
-    lynx_version = f"Lynx/{random.randint(2, 3)}.{random.randint(8, 9)}.{random.randint(0, 2)}"
-    libwww_version = f"libwww-FM/{random.randint(2, 3)}.{random.randint(13, 15)}"
-    ssl_mm_version = f"SSL-MM/{random.randint(1, 2)}.{random.randint(3, 5)}"
-    openssl_version = (
-        f"OpenSSL/{random.randint(1, 3)}.{random.randint(0, 4)}.{random.randint(0, 9)}"
-    )
-    return f"{lynx_version} {libwww_version} {ssl_mm_version} {openssl_version}"

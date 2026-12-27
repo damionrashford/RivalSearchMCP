@@ -1,41 +1,47 @@
 """
 Search tools for FastMCP server.
-Registers web_search across DuckDuckGo, Bing, Yahoo, Mojeek, and Wikipedia.
+Registers web_search across DuckDuckGo, Bing and Wikipedia.
 """
 
 from typing import Annotated
 
-from fastmcp import Context, FastMCP
+from fastmcp import FastMCP
 from pydantic import Field
 
+from rival_search_mcp.tools.limits import TOOL_TIMEOUT_SECONDS
 from rival_search_mcp.tools.multi_search import web_search
+
+Query = Annotated[str, Field(description="Search query string", min_length=2, max_length=500)]
+NumResults = Annotated[
+    int, Field(description="Number of results per engine", ge=1, le=20, default=10)
+]
+ExtractContent = Annotated[
+    bool,
+    Field(
+        description=(
+            "Read each result page and add an excerpt (first 500 characters of its "
+            "text) to the result. Slower; pages that cannot be read get no excerpt, "
+            "and the report says how many were not read in time."
+        )
+    ),
+]
 
 
 def register_search_tools(mcp: FastMCP):
-    """Register all search-related tools."""
-
-    # No Google search tool - removed as requested
+    """Register web_search."""
 
     @mcp.tool(
         name="web_search",
         description=(
-            "Concurrent multi-engine web search across DuckDuckGo, Bing, "
-            "Yahoo, Mojeek, and Wikipedia. Results are deduplicated and "
-            "merged; failures on any single engine do not block the others."
+            "Concurrent multi-engine web search across DuckDuckGo, Bing and "
+            "Wikipedia. Results are deduplicated and merged; failures on any "
+            "single engine do not block the others."
         ),
-        tags={
-            "search",
-            "web",
-            "duckduckgo",
-            "bing",
-            "yahoo",
-            "mojeek",
-            "wikipedia",
-        },
+        tags={"search", "web", "duckduckgo", "bing", "wikipedia"},
         meta={
             "version": "2.0",
             "category": "Search",
-            "engines": ["duckduckgo", "bing", "yahoo", "mojeek", "wikipedia"],
+            "engines": ["duckduckgo", "bing", "wikipedia"],
         },
         annotations={
             "title": "Web Search",
@@ -44,47 +50,18 @@ def register_search_tools(mcp: FastMCP):
             "destructiveHint": False,
             "idempotentHint": False,
         },
-        # 5 engines concurrent + optional per-result content fetch.
-        timeout=90.0,
+        timeout=TOOL_TIMEOUT_SECONDS,
     )
     async def web_search_tool(
-        ctx: Context,
-        query: Annotated[
-            str, Field(description="Search query string", min_length=2, max_length=500)
-        ],
-        num_results: Annotated[
-            int,
-            Field(description="Number of results per engine", ge=1, le=20, default=10),
-        ] = 10,
-        extract_content: Annotated[
-            bool,
-            Field(description="Whether to extract full page content", default=True),
-        ] = True,
-        follow_links: Annotated[
-            bool, Field(description="Whether to follow internal links", default=True)
-        ] = True,
-        max_depth: Annotated[
-            int,
-            Field(description="Maximum depth for link following", ge=1, le=3, default=2),
-        ] = 2,
+        query: Query,
+        num_results: NumResults = 10,
+        extract_content: ExtractContent = False,
     ) -> str:
         """
-        Multi-engine search across DuckDuckGo, Bing, Yahoo, Mojeek, and Wikipedia
-        with input sanitization and rate-limit protection.
+        Multi-engine search across DuckDuckGo, Bing and Wikipedia.
         """
-        from rival_search_mcp.core.security.security import InputValidator
-
-        validator = InputValidator()
-        valid_query, cleaned_query = validator.validate_search_query(query)
-        if not valid_query:
-            await ctx.error(f"Query validation failed: {cleaned_query}")
-            return f"❌ **Error:** Invalid query: {cleaned_query}"
-
         return await web_search(
-            query=cleaned_query,
-            ctx=ctx,
+            query=query,
             num_results=num_results,
             extract_content=extract_content,
-            follow_links=follow_links,
-            max_depth=max_depth,
         )

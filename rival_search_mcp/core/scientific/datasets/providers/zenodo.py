@@ -11,11 +11,16 @@ focused -- callers who want the other content types can use the
 academic search tool instead.
 """
 
-from typing import Any, Dict, List
+from typing import Any
 
 import httpx
 
 from rival_search_mcp.logging.logger import logger
+
+from ...sources import SourceError
+
+_MAX_PAGE = 100
+_MAX_DESCRIPTION_CHARS = 500
 
 
 class ZenodoDatasetProvider:
@@ -30,37 +35,26 @@ class ZenodoDatasetProvider:
             "Accept": "application/json",
         }
 
-    async def search(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
+    async def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Datasets matching `query`, best match first. Raises SourceError."""
         params = {
             "q": query,
-            "size": min(limit, 100),
+            "size": min(limit, _MAX_PAGE),
             "type": "dataset",
             "sort": "bestmatch",
         }
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                r = await client.get(self.api_url, params=params)
-                if r.status_code != 200:
-                    logger.warning(
-                        "zenodo returned %s (body: %s)",
-                        r.status_code,
-                        r.text[:200],
-                    )
-                    return []
-                hits = r.json().get("hits", {}).get("hits", [])
-                out = [self._format(h) for h in hits[:limit]]
-                logger.info("zenodo: %d for %r", len(out), query)
-                return out
-        except httpx.HTTPError as e:
-            logger.warning("zenodo network error: %s", e)
-            return []
-        except Exception:
-            logger.exception("zenodo unexpected error")
-            return []
+        async with httpx.AsyncClient(
+            headers=self.headers, timeout=30.0, follow_redirects=True
+        ) as client:
+            r = await client.get(self.api_url, params=params)
+            if r.status_code != 200:
+                raise SourceError(f"HTTP {r.status_code}")
+            hits = r.json()["hits"]["hits"]
+            out = [self._format(h) for h in hits[:limit]]
+            logger.info("zenodo: %d for %r", len(out), query)
+            return out
 
-    def _format(self, hit: Dict[str, Any]) -> Dict[str, Any]:
+    def _format(self, hit: dict[str, Any]) -> dict[str, Any]:
         meta = hit.get("metadata") or {}
         creators = meta.get("creators") or []
         owner = creators[0].get("name", "") if creators else ""
@@ -70,7 +64,7 @@ class ZenodoDatasetProvider:
         return {
             "id": hit.get("id"),
             "title": meta.get("title", ""),
-            "description": (meta.get("description") or "").strip()[:500],
+            "description": (meta.get("description") or "").strip()[:_MAX_DESCRIPTION_CHARS],
             "owner_name": owner,
             "url": url,
             "license": (meta.get("license") or {}).get("id", ""),
@@ -81,6 +75,3 @@ class ZenodoDatasetProvider:
             "tags": keywords,
             "source": "zenodo",
         }
-
-    def close(self):
-        """Nothing to close; AsyncClient is used per-call."""

@@ -1,10 +1,15 @@
-#!/usr/bin/env python3
-"""
-Middleware package for RivalSearchMCP.
-"""
+"""Middleware package for RivalSearchMCP."""
 
-from .middleware import *  # noqa: F403
+from .middleware import (
+    PerformanceMonitoringMiddleware,
+    caller_identity,
+    performance_monitoring,
+    register_middleware,
+)
 
 __all__ = [
-    # Middleware functionality
+    "PerformanceMonitoringMiddleware",
+    "caller_identity",
+    "performance_monitoring",
+    "register_middleware",
 ]

@@ -15,10 +15,12 @@ The three kinds of disagreement worth surfacing deterministically:
                claim ("X is safe" vs "X is unsafe", "Y supports Z" vs
                "Y does not support Z").
 
+Dates saying when a citation was read or a page was changed are left out of
+the first two: two reference lists differ in them without disagreeing.
+
 All three are extracted with regex + a small set of hand-tuned
-heuristics; they're deliberately boring and auditable. Optional
-semantic-conflict detection via the client's LLM (`ctx.sample()`) is
-a separate concern wired at the tool layer.
+heuristics; they're deliberately boring and auditable. The work and the
+report are both bounded: see the MAX_* constants.
 """
 
 from __future__ import annotations
@@ -26,11 +28,34 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from enum import StrEnum
+from typing import Any
+
+# Numbers (and, separately, dates) compared per source, in reading order. The
+# comparison is pairwise, and the caller runs it on the event loop.
+MAX_VALUES_PER_SOURCE = 50
+# Conflicts in one report. The rest are only counted.
+MAX_CONFLICTS = 10
+_MAX_VALUE_CHARS = 40
+_MAX_CLAIM_CHARS = 200
+_MAX_CONTEXT_CHARS = 200
+# Numbers this close (relative difference) are taken to agree.
+_AGREEMENT_TOLERANCE = 0.05
+# Two values are compared only if the text around them shares this many words.
+_MIN_TOPIC_OVERLAP = 2
+# How far into a source the polarity check looks: from the claim's subject to
+# its verb, and from the verb to the rest of the claim.
+_SUBJECT_WINDOW_CHARS = 150
+_TAIL_WINDOW_CHARS = 100
 
 
-class ConflictType(str, Enum):
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+class ConflictType(StrEnum):
+    """The kind of disagreement."""
+
     NUMERIC = "numeric"
     DATE = "date"
     POLARITY = "polarity"
@@ -51,7 +76,8 @@ class Conflict:
     # 0..1 confidence that this is a real conflict (not false positive)
     confidence: float = 0.5
 
-    def as_dict(self) -> Dict[str, Any]:
+    def as_dict(self) -> dict[str, Any]:
+        """The form reported to the caller."""
         return {
             "type": self.type.value,
             "topic": self.topic,
@@ -69,19 +95,12 @@ class Conflict:
 class ConflictReport:
     """Aggregate report across all pairs of sources."""
 
-    claim: Optional[str]
+    claim: str | None
     source_count: int
-    conflicts: List[Conflict] = field(default_factory=list)
-    agreements: List[Dict[str, Any]] = field(default_factory=list)
-
-    def as_dict(self) -> Dict[str, Any]:
-        return {
-            "claim": self.claim,
-            "source_count": self.source_count,
-            "conflict_count": len(self.conflicts),
-            "conflicts": [c.as_dict() for c in self.conflicts],
-            "agreements": self.agreements,
-        }
+    conflicts: list[Conflict] = field(default_factory=list)
+    agreements: list[dict[str, Any]] = field(default_factory=list)
+    # Conflicts that were found but left out of `conflicts` by MAX_CONFLICTS.
+    omitted_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +126,7 @@ def _context_around(text: str, start: int, end: int, radius: int = 60) -> str:
         snippet = "…" + snippet
     if hi < len(text):
         snippet = snippet + "…"
-    return _normalize(snippet)
+    return _clip(_normalize(snippet), _MAX_CONTEXT_CHARS)
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +170,7 @@ _SCALE_MULTIPLIERS = {
 }
 
 
-def _parse_number(raw: str, unit: str) -> Optional[float]:
+def _parse_number(raw: str, unit: str) -> float | None:
     try:
         v = float(raw.replace(",", ""))
     except ValueError:
@@ -195,9 +214,9 @@ def _unit_class(unit: str) -> str:
     return "bare"
 
 
-def _extract_numbers(text: str) -> List[Tuple[float, str, str, int, int]]:
+def _extract_numbers(text: str) -> list[tuple[float, str, str, int, int]]:
     """Return list of (value, unit_class, raw_text, start, end)."""
-    out: List[Tuple[float, str, str, int, int]] = []
+    out: list[tuple[float, str, str, int, int]] = []
     for m in _NUMBER_RE.finditer(text):
         raw_val = m.group("value")
         unit = m.group("unit") or ""
@@ -247,41 +266,63 @@ _MONTH_IDX = {
 }
 
 
-def _extract_dates(text: str) -> List[Tuple[date, str, int, int, str]]:
+# Any of the ways a citation writes a date.
+_CITED_DATE = (
+    rf"(?:\d{{1,2}}\s+{_MONTH}\.?,?\s+\d{{4}}"
+    rf"|{_MONTH}\.?\s+(?:\d{{1,2}},?\s+)?\d{{4}}"
+    r"|\d{4}-\d{2}-\d{2}"
+    r"|\d{1,2}/\d{1,2}/\d{2,4})"
+)
+# A date about the citation or the page, not about its subject, with the words
+# that mark it and any time of day after it. "Retrieved" and its like count
+# when capitalised or in brackets: "was retrieved on 4 May" is an event.
+_ACCESS_DATE_RE = re.compile(
+    r"(?:"
+    r"\b(?i:last\s+(?:updated|edited|modified|reviewed|accessed|checked)"
+    r"|date\s+accessed|archived\s+from\s+the\s+original(?:\s*\([^)]{0,20}\))?)"
+    r"|\b(?:Retrieved|Accessed|Archived)"
+    r"|(?<=[(\[])(?i:retrieved|accessed|archived)"
+    r")"
+    r"(?:\s+(?i:on|at|date))?\s*[:,]?\s*"
+    rf"(?i:{_CITED_DATE})"
+    r"(?:,?\s+at\s+\d{1,2}:\d{2})?"
+)
+
+
+def _without_access_dates(text: str) -> str:
+    """`text` with the dates of `_ACCESS_DATE_RE` blanked, its length unchanged."""
+    return _ACCESS_DATE_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def _date_from_match(m: re.Match, kind: str) -> tuple[date, str] | None:
+    """The date and its precision for one match of a `_DATE_PATTERNS` entry,
+    or None when the match is not a date."""
+    if kind == "YEAR":
+        year = int(m.group(0))
+        return (date(year, 1, 1), "year") if 1900 <= year <= 2100 else None
+    if kind == "ISO":
+        return date.fromisoformat(m.group(0)), "full"
+    month_group, day_group = (1, 2) if kind == "MDY" else (2, 1)
+    month = _MONTH_IDX.get(m.group(month_group).lower())
+    if not month:
+        return None
+    return date(int(m.group(3)), month, int(m.group(day_group))), "full"
+
+
+def _extract_dates(text: str) -> list[tuple[date, str, int, int, str]]:
     """Return list of (date, raw_text, start, end, precision).
 
     precision is one of: "full" (year+month+day), "year" (year only).
     """
-    found: List[Tuple[date, str, int, int, str]] = []
+    found: list[tuple[date, str, int, int, str]] = []
     for pattern, kind in _DATE_PATTERNS:
         for m in pattern.finditer(text):
             try:
-                if kind == "MDY":
-                    mo = _MONTH_IDX.get(m.group(1).lower())
-                    day = int(m.group(2))
-                    yr = int(m.group(3))
-                    if not mo:
-                        continue
-                    d = date(yr, mo, day)
-                    found.append((d, m.group(0), m.start(), m.end(), "full"))
-                elif kind == "DMY":
-                    day = int(m.group(1))
-                    mo = _MONTH_IDX.get(m.group(2).lower())
-                    yr = int(m.group(3))
-                    if not mo:
-                        continue
-                    d = date(yr, mo, day)
-                    found.append((d, m.group(0), m.start(), m.end(), "full"))
-                elif kind == "ISO":
-                    d = date.fromisoformat(m.group(0))
-                    found.append((d, m.group(0), m.start(), m.end(), "full"))
-                elif kind == "YEAR":
-                    yr = int(m.group(0))
-                    if 1900 <= yr <= 2100:
-                        d = date(yr, 1, 1)
-                        found.append((d, m.group(0), m.start(), m.end(), "year"))
-            except (ValueError, AttributeError):
+                parsed = _date_from_match(m, kind)
+            except ValueError:  # an impossible date such as 2024-02-30
                 continue
+            if parsed:
+                found.append((parsed[0], m.group(0), m.start(), m.end(), parsed[1]))
     return found
 
 
@@ -315,15 +356,22 @@ _NEGATION_TOKENS = {
 }
 
 
+_WORD_RE = re.compile(r"[a-z']+")
+
+
 def _has_negation_near(text: str, center_start: int, center_end: int, radius: int = 30) -> bool:
-    lo = max(0, center_start - radius)
-    hi = min(len(text), center_end + radius)
-    window = text[lo:hi].lower()
-    tokens = re.findall(r"\b[a-z']+\b", window)
-    return any(t in _NEGATION_TOKENS for t in tokens)
+    lo = center_start - radius
+    hi = center_end + radius
+    # Words are matched on the whole text so the window cannot cut "casino"
+    # down to "no".
+    return any(
+        m.group(0) in _NEGATION_TOKENS
+        for m in _WORD_RE.finditer(text.lower())
+        if m.end() > lo and m.start() < hi
+    )
 
 
-def _claim_polarity(text: str, claim: str) -> Optional[bool]:
+def _claim_polarity(text: str, claim: str) -> bool | None:
     """Return True if `claim` is supported, False if negated, None if absent.
 
     Strategy:
@@ -331,7 +379,7 @@ def _claim_polarity(text: str, claim: str) -> Optional[bool]:
          negation token sits within 30 chars on either side.
       2. Otherwise, split the claim into subject + tail on the first
          content word past "is/are/was/were/has/have". If the subject
-         phrase appears followed by a tail word within ~40 chars AND a
+         phrase appears followed by the verb and a tail word nearby AND a
          negation token sits between them, treat that as an opposing
          stance ("the vaccine is not safe" opposes "the vaccine is safe").
     """
@@ -356,22 +404,24 @@ def _claim_polarity(text: str, claim: str) -> Optional[bool]:
     sub_idx = text_lc.find(subject)
     if sub_idx == -1:
         return None
-    # Look for the first occurrence of the tail within ~60 chars after the copula
+    # The copula has to follow the subject closely, and the tail the copula.
     window_start = sub_idx + len(subject)
-    window = text_lc[window_start : window_start + 150]
-    if copula not in window:
+    window = text_lc[window_start : window_start + _SUBJECT_WINDOW_CHARS]
+    copula_match = re.search(rf"\b{copula}\b", window)
+    if not copula_match:
         return None
-    copula_idx = window.find(copula) + window_start
-    tail_in_window = text_lc[copula_idx : copula_idx + 100]
+    copula_idx = copula_match.start() + window_start
+    tail_in_window = text_lc[copula_idx : copula_idx + _TAIL_WINDOW_CHARS]
     tail_first_word = (tail.split() or [""])[0]
-    if not tail_first_word or tail_first_word not in tail_in_window:
+    if not tail_first_word:
         return None
-    tail_idx = tail_in_window.find(tail_first_word) + copula_idx
+    # A whole word: "unsafe" is not the tail "safe".
+    tail_match = re.search(rf"(?<!\w){re.escape(tail_first_word)}(?!\w)", tail_in_window)
+    if not tail_match:
+        return None
     # Negation between copula and tail => opposing stance.
-    between = text_lc[copula_idx:tail_idx]
-    if any(tok in between for tok in _NEGATION_TOKENS):
-        return False
-    return True
+    between = tail_in_window[: tail_match.start()]
+    return not any(word in _NEGATION_TOKENS for word in _WORD_RE.findall(between))
 
 
 # ---------------------------------------------------------------------------
@@ -425,38 +475,45 @@ def _relative_diff(a: float, b: float) -> float:
     return abs(a - b) / max(abs(a), abs(b), 1e-9)
 
 
-def _find_numeric_conflicts(sources: List[str]) -> List[Conflict]:
-    extracted = [_extract_numbers(s) for s in sources]
-    conflicts: List[Conflict] = []
+def _with_signatures(source: str, found: list, start: int) -> list:
+    """The first MAX_VALUES_PER_SOURCE findings that have a topic, each paired
+    with its signature. `start` is where a finding keeps its start offset."""
+    signed = []
+    for item in found:
+        signature = _topic_signature(source, item[start], item[start + 1])
+        if not signature:
+            continue
+        signed.append((item, signature))
+        if len(signed) == MAX_VALUES_PER_SOURCE:
+            break
+    return signed
+
+
+def _find_numeric_conflicts(sources: list[str]) -> list[Conflict]:
+    extracted = [_with_signatures(s, _extract_numbers(s), start=3) for s in sources]
+    conflicts: list[Conflict] = []
 
     for i, nums_i in enumerate(extracted):
         for j in range(i + 1, len(sources)):
-            nums_j = extracted[j]
-            for val_i, cls_i, raw_i, s_i, e_i in nums_i:
-                sig_i = _topic_signature(sources[i], s_i, e_i)
-                if not sig_i:
-                    continue
-                for val_j, cls_j, raw_j, s_j, e_j in nums_j:
+            for (val_i, cls_i, raw_i, s_i, e_i), sig_i in nums_i:
+                for (val_j, cls_j, raw_j, s_j, e_j), sig_j in extracted[j]:
                     if cls_i != cls_j:
                         continue
-                    if _relative_diff(val_i, val_j) < 0.05:
+                    if _relative_diff(val_i, val_j) < _AGREEMENT_TOLERANCE:
                         continue  # essentially agrees
-                    sig_j = _topic_signature(sources[j], s_j, e_j)
-                    if not sig_j:
-                        continue
                     overlap = sig_i & sig_j
-                    if len(overlap) < 2:
+                    if len(overlap) < _MIN_TOPIC_OVERLAP:
                         continue  # not actually about the same thing
                     # Confidence scales with signature overlap + unit match.
                     conf = min(1.0, 0.5 + 0.1 * len(overlap))
                     conflicts.append(
                         Conflict(
                             type=ConflictType.NUMERIC,
-                            topic=" ".join(sorted(overlap)[:5]),
+                            topic=_clip(" ".join(sorted(overlap)[:5]), _MAX_CLAIM_CHARS),
                             source_a_index=i,
                             source_b_index=j,
-                            value_a=raw_i,
-                            value_b=raw_j,
+                            value_a=_clip(raw_i, _MAX_VALUE_CHARS),
+                            value_b=_clip(raw_j, _MAX_VALUE_CHARS),
                             context_a=_context_around(sources[i], s_i, e_i),
                             context_b=_context_around(sources[j], s_j, e_j),
                             confidence=conf,
@@ -470,18 +527,14 @@ def _find_numeric_conflicts(sources: List[str]) -> List[Conflict]:
 # ---------------------------------------------------------------------------
 
 
-def _find_date_conflicts(sources: List[str]) -> List[Conflict]:
-    extracted = [_extract_dates(s) for s in sources]
-    conflicts: List[Conflict] = []
+def _find_date_conflicts(sources: list[str]) -> list[Conflict]:
+    extracted = [_with_signatures(s, _extract_dates(s), start=2) for s in sources]
+    conflicts: list[Conflict] = []
 
     for i, dates_i in enumerate(extracted):
         for j in range(i + 1, len(sources)):
-            dates_j = extracted[j]
-            for d_i, raw_i, s_i, e_i, prec_i in dates_i:
-                sig_i = _topic_signature(sources[i], s_i, e_i)
-                if not sig_i:
-                    continue
-                for d_j, raw_j, s_j, e_j, prec_j in dates_j:
+            for (d_i, raw_i, s_i, e_i, prec_i), sig_i in dates_i:
+                for (d_j, raw_j, s_j, e_j, prec_j), sig_j in extracted[j]:
                     # Only compare at the shared precision.
                     if prec_i == "year" or prec_j == "year":
                         if d_i.year == d_j.year:
@@ -489,16 +542,13 @@ def _find_date_conflicts(sources: List[str]) -> List[Conflict]:
                     else:
                         if d_i == d_j:
                             continue
-                    sig_j = _topic_signature(sources[j], s_j, e_j)
-                    if not sig_j:
-                        continue
                     overlap = sig_i & sig_j
-                    if len(overlap) < 2:
+                    if len(overlap) < _MIN_TOPIC_OVERLAP:
                         continue
                     conflicts.append(
                         Conflict(
                             type=ConflictType.DATE,
-                            topic=" ".join(sorted(overlap)[:5]),
+                            topic=_clip(" ".join(sorted(overlap)[:5]), _MAX_CLAIM_CHARS),
                             source_a_index=i,
                             source_b_index=j,
                             value_a=raw_i,
@@ -516,21 +566,21 @@ def _find_date_conflicts(sources: List[str]) -> List[Conflict]:
 # ---------------------------------------------------------------------------
 
 
-def _find_polarity_conflicts(sources: List[str], claim: str) -> List[Conflict]:
-    polarities: List[Tuple[int, bool]] = []
+def _find_polarity_conflicts(sources: list[str], claim: str) -> list[Conflict]:
+    polarities: list[tuple[int, bool]] = []
     for i, src in enumerate(sources):
         p = _claim_polarity(src, claim)
         if p is not None:
             polarities.append((i, p))
 
-    conflicts: List[Conflict] = []
+    conflicts: list[Conflict] = []
     for a, (i, pi) in enumerate(polarities):
         for j, pj in polarities[a + 1 :]:
             if pi != pj:
                 conflicts.append(
                     Conflict(
                         type=ConflictType.POLARITY,
-                        topic=claim,
+                        topic=_clip(claim, _MAX_CLAIM_CHARS),
                         source_a_index=i,
                         source_b_index=j,
                         value_a="supports" if pi else "contradicts",
@@ -556,32 +606,42 @@ def _snippet_around_claim(text: str, claim: str) -> str:
 
 
 def find_conflicts(
-    sources: List[str],
-    claim: Optional[str] = None,
+    sources: list[str],
+    claim: str | None = None,
 ) -> ConflictReport:
     """Run every rule-based detector across a list of source snippets."""
     sources = [_normalize(s) for s in sources]
-    conflicts: List[Conflict] = []
-    conflicts.extend(_find_numeric_conflicts(sources))
-    conflicts.extend(_find_date_conflicts(sources))
+    # A date's day and year are numbers too, so both comparisons skip them.
+    compared = [_without_access_dates(s) for s in sources]
+    conflicts: list[Conflict] = []
+    conflicts.extend(_find_numeric_conflicts(compared))
+    conflicts.extend(_find_date_conflicts(compared))
     if claim:
         conflicts.extend(_find_polarity_conflicts(sources, claim))
 
     # Surface pairwise agreements when a claim was given -- useful signal
     # that sources concur rather than just that they don't disagree.
-    agreements: List[Dict[str, Any]] = []
+    agreements: list[dict[str, Any]] = []
     if claim:
         support_positions = [(i, _claim_polarity(s, claim)) for i, s in enumerate(sources)]
         supporters = [i for i, p in support_positions if p is True]
+        shown_claim = _clip(claim, _MAX_CLAIM_CHARS)
         opponents = [i for i, p in support_positions if p is False]
         if len(supporters) >= 2:
-            agreements.append({"type": "supports_claim", "sources": supporters, "claim": claim})
+            agreements.append(
+                {"type": "supports_claim", "sources": supporters, "claim": shown_claim}
+            )
         if len(opponents) >= 2:
-            agreements.append({"type": "opposes_claim", "sources": opponents, "claim": claim})
+            agreements.append({"type": "opposes_claim", "sources": opponents, "claim": shown_claim})
+
+    # Disagreements about the caller's claim answer the question asked, so
+    # they come first. Within each group, highest confidence first.
+    conflicts.sort(key=lambda c: (c.type is not ConflictType.POLARITY, -c.confidence))
 
     return ConflictReport(
         claim=claim,
         source_count=len(sources),
-        conflicts=conflicts,
+        conflicts=conflicts[:MAX_CONFLICTS],
         agreements=agreements,
+        omitted_count=max(0, len(conflicts) - MAX_CONFLICTS),
     )

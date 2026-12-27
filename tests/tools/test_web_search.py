@@ -37,7 +37,6 @@ async def test_multi_search_num_results():
                 "query": "machine learning",
                 "num_results": 3,
                 "extract_content": False,
-                "follow_links": False,
             },
         )
 
@@ -53,7 +52,7 @@ async def test_multi_search_extract_content_flag():
         # Test with extract_content=False (faster)
         result = await client.call_tool(
             "web_search",
-            {"query": "Python", "num_results": 3, "extract_content": False, "follow_links": False},
+            {"query": "Python", "num_results": 3, "extract_content": False},
         )
 
         output = result.content[0].text
@@ -96,7 +95,6 @@ async def test_multi_search_quality():
                 "query": "TypeScript programming",
                 "num_results": 5,
                 "extract_content": False,
-                "follow_links": False,
             },
         )
 

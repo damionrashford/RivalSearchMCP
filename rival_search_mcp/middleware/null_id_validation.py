@@ -16,10 +16,10 @@ JSON-RPC error response.
 
 import json
 import logging
-from typing import Callable
+from collections.abc import Callable
 
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 
 logger = logging.getLogger("null_id_validation")
@@ -64,7 +64,7 @@ class NullIdValidationMiddleware(BaseHTTPMiddleware):
 
         try:
             body = await request.body()
-        except Exception as e:
+        except ClientDisconnect as e:
             logger.warning("NullIdValidation: could not read body: %s", e)
             return await call_next(request)
 

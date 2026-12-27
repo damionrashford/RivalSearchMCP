@@ -1,38 +1,24 @@
 """
-Pytest configuration - sets up file logging with timestamps for all test output.
+Pytest configuration.
+
+Everything under tests/tools/ calls real sites, so it is marked `live`:
+`pytest -m "not live"` runs only the tests that need no network.
 """
 
-from tests.test_logging import get_log_path, log_test_event, setup_test_logging
+from pathlib import Path
+
+import pytest
+
+_LIVE_DIR = Path(__file__).parent / "tools"
 
 
 def pytest_configure(config):
-    """Configure logging before any tests run."""
-    setup_test_logging()
-    log_path = get_log_path()
-    print(f"\n>>> All test output logged to: {log_path}\n")
+    """Register the marker here so that `--strict-markers` accepts it."""
+    config.addinivalue_line("markers", "live: needs the internet (everything under tests/tools/)")
 
 
-def pytest_runtest_setup(item):
-    """Log each test start."""
-    log_test_event("START", tool=item.name, params="", status="running")
-
-
-def pytest_runtest_teardown(item):
-    """Log each test completion."""
-    log_test_event("END", tool=item.name, params="", status="completed")
-
-
-def pytest_runtest_logreport(report):
-    """Log test results (pass/fail)."""
-    if report.when == "call":
-        status = "PASS" if report.passed else "FAIL"
-        details = report.longreprtext if report.failed else ""
-        log_test_event("RESULT", tool=report.nodeid, status=status, details=details[:200])
-
-
-def pytest_sessionfinish(session, exitstatus):
-    """Log session end and final summary."""
-    from tests.test_logging import get_log_path
-
-    log_test_event("SESSION_END", details=f"exitstatus={exitstatus}")
-    print(f"\n>>> Full log: {get_log_path()}\n")
+def pytest_collection_modifyitems(items):
+    """Mark the live tests by where they are, so a new one cannot be missed."""
+    for item in items:
+        if _LIVE_DIR in item.path.parents:
+            item.add_marker(pytest.mark.live)

@@ -1,27 +1,105 @@
 """
 Scientific research tools for FastMCP server.
-Provides academic paper search and dataset discovery using refactored modules.
+Registers scientific_research: academic paper search and dataset discovery.
 """
 
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import Annotated, Any, Literal, get_args
 
-from fastmcp import Context, FastMCP
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from pydantic import Field
-from typing_extensions import Annotated
 
 from rival_search_mcp.core.quality import assess_results, summarize_quality
 from rival_search_mcp.core.scientific.datasets.orchestrator import DatasetDiscoveryOrchestrator
 from rival_search_mcp.core.scientific.search.orchestrator import AcademicSearchOrchestrator
-from rival_search_mcp.logging.logger import logger
+from rival_search_mcp.core.scientific.sources import describe_failures
+from rival_search_mcp.tools.limits import TOOL_TIMEOUT_SECONDS
 from rival_search_mcp.utils.markdown_formatter import (
     format_academic_search_markdown,
     format_dataset_discovery_markdown,
 )
 
+AcademicSource = Literal["openalex", "crossref", "arxiv", "pubmed", "europepmc"]
+DatasetSource = Literal["kaggle", "huggingface", "zenodo"]
+Source = Literal[AcademicSource, DatasetSource]
+
+_SOURCES_BY_OPERATION = {
+    "academic_search": get_args(AcademicSource),
+    "dataset_discovery": get_args(DatasetSource),
+}
+_DEFAULT_SOURCES = {
+    "academic_search": ["openalex", "crossref", "arxiv"],
+    "dataset_discovery": list(get_args(DatasetSource)),
+}
+
+
+Operation = Annotated[
+    Literal["academic_search", "dataset_discovery"],
+    Field(description="Operation type: 'academic_search' or 'dataset_discovery'"),
+]
+Query = Annotated[str, Field(description="Search query", min_length=1, max_length=500)]
+MaxResults = Annotated[int, Field(description="Maximum results to return", ge=1, le=50, default=10)]
+Sources = Annotated[
+    list[Source] | None,
+    Field(
+        description=(
+            "Sources to query. academic_search: openalex, crossref, arxiv, pubmed, "
+            "europepmc (default: openalex, crossref, arxiv). dataset_discovery: "
+            "kaggle, huggingface, zenodo (default: all three)."
+        )
+    ),
+]
+
+
+def _sources_for(operation: str, requested: list[str] | None) -> list[str]:
+    """The sources to query. Raises ToolError for one the operation lacks."""
+    valid = _SOURCES_BY_OPERATION[operation]
+    sources = requested or _DEFAULT_SOURCES[operation]
+    wrong = [s for s in sources if s not in valid]
+    if wrong:
+        raise ToolError(
+            f"{', '.join(wrong)} cannot be used with {operation}. "
+            f"Its sources are: {', '.join(valid)}."
+        )
+    return sources
+
+
+def _format_report(
+    operation: str,
+    query: str,
+    sources: list[str],
+    items: list[dict[str, Any]],
+    failed: list[dict[str, str]],
+) -> str:
+    """Score the papers or datasets and render them as markdown."""
+    items = assess_results(items, skip_bad_urls=True)
+    failed_names = {f["source"] for f in failed}
+    data: dict[str, Any] = {
+        "query": query,
+        "failed_sources": failed,
+        "metadata": {
+            "total_results": len(items),
+            "sources_searched": [s for s in sources if s not in failed_names],
+            "timestamp": datetime.now().isoformat(),
+            "confidence": summarize_quality(items),
+        },
+    }
+    if operation == "academic_search":
+        data["results"] = items
+        report = format_academic_search_markdown(data)
+    else:
+        data["datasets"] = items
+        report = format_dataset_discovery_markdown(data)
+    # Neither formatter renders `failed_sources`.
+    if failed:
+        notes = "".join(f"\n- **{f['source']}** could not be read: {f['reason']}" for f in failed)
+        report += f"\n\n## Source notes\n{notes}"
+    return report
+
 
 def register_scientific_tools(mcp: FastMCP):
-    """Register scientific research tools using refactored orchestrators."""
+    """Register scientific_research."""
 
     academic_orchestrator = AcademicSearchOrchestrator()
     dataset_orchestrator = DatasetDiscoveryOrchestrator()
@@ -34,24 +112,13 @@ def register_scientific_tools(mcp: FastMCP):
             "destructiveHint": False,
             "idempotentHint": True,
         },
-        timeout=120.0,
+        timeout=TOOL_TIMEOUT_SECONDS,
     )
     async def scientific_research(
-        ctx: Context,
-        operation: Annotated[
-            Literal["academic_search", "dataset_discovery"],
-            Field(description="Operation type: 'academic_search' or 'dataset_discovery'"),
-        ],
-        query: Annotated[str, Field(description="Search query", min_length=1, max_length=500)],
-        max_results: Annotated[
-            int, Field(description="Maximum results to return", ge=1, le=50, default=10)
-        ] = 10,
-        sources: Annotated[
-            Optional[List[str]], Field(description="Specific sources to search (optional)")
-        ] = None,
-        categories: Annotated[
-            Optional[List[str]], Field(description="Categories for dataset discovery (optional)")
-        ] = None,
+        operation: Operation,
+        query: Query,
+        max_results: MaxResults = 10,
+        sources: Sources = None,
     ) -> str:
         """
         Scientific research tool for academic papers and datasets.
@@ -72,89 +139,35 @@ def register_scientific_tools(mcp: FastMCP):
           - kaggle           Kaggle datasets list endpoint
           - huggingface      HuggingFace Hub datasets
           - zenodo           CERN's open-science repository (CC-licensed)
-          - dataverse        Harvard Dataverse (largest research-data repo)
 
-        Defaults pick the highest-recall combination per operation; pass
-        `sources=[...]` to restrict.
+        Results are interleaved across sources. A source that fails is listed
+        with its reason; the call fails when nothing is found.
         """
-        try:
-            if ctx:
-                await ctx.report_progress(progress=0, total=100)
-                await ctx.info(f"🔬 Performing {operation} for: {query}")
+        sources = _sources_for(operation, sources)
 
-            if operation == "academic_search":
-                if sources is None:
-                    sources = ["openalex", "crossref", "arxiv"]
+        if operation == "academic_search":
+            items, failed = await academic_orchestrator.search(
+                query=query, sources=sources, limit=max_results
+            )
+        else:
+            items, failed = await dataset_orchestrator.search_datasets(
+                query=query, sources=sources, limit=max_results
+            )
 
-                result = await academic_orchestrator.search_academic_papers(
-                    query=query, sources=sources, limit=max_results
-                )
+        if not items:
+            raise ToolError(_nothing_found_message(query, sources, failed))
 
-                try:
-                    result = assess_results(result)
-                    confidence = summarize_quality(result)
-                except Exception as e:
-                    logger.warning("scientific_research quality scoring failed: %s", e)
-                    confidence = None
+        return _format_report(operation, query, sources, items, failed)
 
-                formatted_result = format_academic_search_markdown(
-                    {
-                        "status": "success",
-                        "query": query,
-                        "results": result,
-                        "metadata": {
-                            "total_results": len(result),
-                            "sources_used": sources,
-                            "timestamp": datetime.now().isoformat(),
-                            **({"confidence": confidence} if confidence else {}),
-                        },
-                    }
-                )
 
-            else:  # dataset_discovery
-                if categories is None:
-                    categories = ["computer_science"]
-
-                result = await dataset_orchestrator.search_datasets(
-                    query=query, sources=sources or [], limit=max_results
-                )
-
-                try:
-                    result = assess_results(result)
-                    confidence = summarize_quality(result)
-                except Exception as e:
-                    logger.warning("dataset_discovery quality scoring failed: %s", e)
-                    confidence = None
-
-                formatted_result = format_dataset_discovery_markdown(
-                    {
-                        "status": "success",
-                        "query": query,
-                        "datasets": result,
-                        "metadata": {
-                            "total_results": len(result),
-                            "categories_searched": categories,
-                            "timestamp": datetime.now().isoformat(),
-                            **({"confidence": confidence} if confidence else {}),
-                        },
-                    }
-                )
-
-            if ctx:
-                await ctx.report_progress(progress=100, total=100)
-
-            return formatted_result
-
-        except Exception as e:
-            logger.error(f"Scientific research failed: {e}")
-            error_result = {
-                "status": "error",
-                "error": str(e),
-                "query": query,
-                "operation": operation,
-            }
-
-            if "dataset" in operation:
-                return format_dataset_discovery_markdown(error_result)
-            else:
-                return format_academic_search_markdown(error_result)
+def _nothing_found_message(query: str, sources: list[str], failed: list[dict[str, str]]) -> str:
+    """Why there is nothing to report: every source failed, or none had a match."""
+    if len(failed) == len(sources):
+        return (
+            f"scientific_research failed, no source could answer ({describe_failures(failed)}). "
+            "Retry in a few minutes or pick other `sources`."
+        )
+    message = f"scientific_research found nothing for {query!r}."
+    if failed:
+        message += f" Sources that could not answer: {describe_failures(failed)}."
+    return message + " Try a broader query or other `sources`."

@@ -12,17 +12,20 @@ venue), citation count, abstract (reconstructed from inverted
 index), DOI, and open-access PDF URL when available.
 """
 
-from typing import Any, Dict, List
+from typing import Any
 
 import httpx
 
 from rival_search_mcp.logging.logger import logger
 
+from ...sources import SourceError
+
 _API_BASE = "https://api.openalex.org"
 _POLITE_MAILTO = "research@rivalsearchmcp.com"
+_MAX_PAGE = 200
 
 
-def _abstract_from_inverted_index(idx: Dict[str, List[int]]) -> str:
+def _abstract_from_inverted_index(idx: dict[str, list[int]]) -> str:
     """Reconstruct the abstract from OpenAlex's inverted-index storage.
 
     OpenAlex returns abstracts as {word: [position, position, ...]}
@@ -30,7 +33,7 @@ def _abstract_from_inverted_index(idx: Dict[str, List[int]]) -> str:
     """
     if not idx:
         return ""
-    positions: List[str] = []
+    positions: list[str] = []
     for word, indices in idx.items():
         for i in indices:
             while len(positions) <= i:
@@ -50,36 +53,25 @@ class OpenAlexProvider:
             "Accept": "application/json",
         }
 
-    async def search(self, query: str, limit: int = 20, **kwargs: Any) -> List[Dict[str, Any]]:
+    async def search(self, query: str, limit: int = 20, **kwargs: Any) -> list[dict[str, Any]]:
+        """Works matching `query`. Raises SourceError."""
         params = {
             "search": query,
-            "per-page": min(limit, 200),
+            "per-page": min(limit, _MAX_PAGE),
             "mailto": _POLITE_MAILTO,
         }
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                r = await client.get(f"{_API_BASE}/works", params=params)
-                if r.status_code != 200:
-                    logger.warning(
-                        "openalex returned %s (body: %s)",
-                        r.status_code,
-                        r.text[:200],
-                    )
-                    return []
-                results = r.json().get("results", [])
-                papers = [self._format(w) for w in results[:limit]]
-                logger.info("openalex: %d for %r", len(papers), query)
-                return papers
-        except httpx.HTTPError as e:
-            logger.warning("openalex network error: %s", e)
-            return []
-        except Exception:
-            logger.exception("openalex unexpected error")
-            return []
+        async with httpx.AsyncClient(
+            headers=self.headers, timeout=30.0, follow_redirects=True
+        ) as client:
+            r = await client.get(f"{_API_BASE}/works", params=params)
+            if r.status_code != 200:
+                raise SourceError(f"HTTP {r.status_code}")
+            results = r.json()["results"]
+            papers = [self._format(w) for w in results[:limit]]
+            logger.info("openalex: %d for %r", len(papers), query)
+            return papers
 
-    def _format(self, work: Dict[str, Any]) -> Dict[str, Any]:
+    def _format(self, work: dict[str, Any]) -> dict[str, Any]:
         authors = []
         for a in work.get("authorships", []):
             name = (a.get("author") or {}).get("display_name")
@@ -103,6 +95,3 @@ class OpenAlexProvider:
             "paperId": (work.get("id") or "").rsplit("/", 1)[-1],
             "source": "openalex",
         }
-
-    def close(self):
-        """Nothing to close; AsyncClient is used per-call."""

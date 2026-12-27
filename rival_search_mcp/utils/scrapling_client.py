@@ -1,137 +1,87 @@
 """
-Shared Scrapling-backed HTTP client for RivalSearchMCP.
+Page fetching for URLs the server did not choose itself.
 
-Every tool that needs to fetch or parse external content routes
-through here. The point of centralizing:
+A URL passed to these functions comes from a tool argument, a search result
+or a link on a fetched page, so the request goes through
+`rival_search_mcp.core.fetch.public_fetch`, which only reaches public
+internet addresses. The request carries a browser TLS fingerprint, so
+Wikipedia, Reddit and most major publishers answer 200 instead of 403.
 
-  1. One place that knows how to survive Cloudflare / Akamai TLS
-     fingerprinting. Scrapling's AsyncFetcher drives tls_client
-     with a real browser fingerprint + stealthy headers, so
-     Wikipedia / Reddit / most major publishers respond 200 instead
-     of 403.
-
-  2. One parser with reliable text extraction. Scrapling's Selector
-     handles malformed HTML better than BeautifulSoup's html.parser
-     (which silently produces empty `.get_text()` output on some
-     modern pages — Wikipedia being a notable example).
-
-  3. Clean separation between "give me the HTML" and "give me the
-     readable content" — search engines use `fetch_html` to scrape
-     SERPs; research tools use `fetch_text` / `fetch_markdown` to
-     pull article bodies.
+Search engines keep calling Scrapling's AsyncFetcher directly: their result
+page URLs are built from a fixed host in the code.
 
 Public API:
 
-    fetch_page(url, *, timeout, impersonate)   -> Scrapling Page (low-level)
-    fetch_html(url, **kwargs)                  -> raw HTML string or None
-    fetch_text(url, **kwargs)                  -> extracted body text or None
-    fetch_markdown(url, **kwargs)              -> markdown (via markdownify) or None
+    fetch_html(url, timeout=...)       -> raw HTML string or None
+    fetch_text(url, timeout=...)       -> extracted body text or None
+    page_text(html)                    -> the text of a page's main part
+    without_scripts(html)              -> the page minus <script> and <style>
 
-All returns None on non-200 / network failure; callers decide the
-failure mode.
+The two fetches return None on a non-200 answer or a network failure, and raise
+BlockedDestination when the URL does not point at the public internet.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from lxml import etree
+from lxml import html as lxml_html
+from scrapling.parser import Selector
 
+from rival_search_mcp.core.fetch.public_fetch import FetchFailed, fetch_public_as_browser
 from rival_search_mcp.logging.logger import logger
 
 DEFAULT_TIMEOUT = 30
 
 
-async def fetch_page(
-    url: str,
-    *,
-    timeout: int = DEFAULT_TIMEOUT,
-    impersonate: Optional[str] = None,
-    headers: Optional[dict] = None,
-    params: Optional[dict] = None,
-) -> Any:
-    """Low-level fetch. Returns a Scrapling Page object or None on
-    failure. Callers that need status / response headers / custom
-    body handling use this directly."""
-    try:
-        from scrapling.fetchers import AsyncFetcher
-    except ImportError as e:
-        logger.error("scrapling not installed: %s", e)
-        return None
-
-    kwargs: dict = {"stealthy_headers": True, "timeout": timeout}
-    if impersonate:
-        kwargs["impersonate"] = impersonate
-    if headers:
-        kwargs["headers"] = headers
-    if params:
-        kwargs["params"] = params
-
-    try:
-        return await AsyncFetcher.get(url, **kwargs)
-    except Exception as e:
-        logger.warning("scrapling fetch failed for %s: %s", url, e)
-        return None
-
-
-async def fetch_html(url: str, **kwargs: Any) -> Optional[str]:
+async def fetch_html(url: str, *, timeout: int = DEFAULT_TIMEOUT) -> str | None:
     """Return raw HTML body (str) or None on non-200 / failure."""
-    page = await fetch_page(url, **kwargs)
-    if page is None:
-        return None
-    if getattr(page, "status", None) != 200:
-        logger.debug(
-            "fetch_html non-200 for %s: status=%s",
-            url,
-            getattr(page, "status", None),
-        )
-        return None
-    # Scrapling Page exposes .text (str) and .body (bytes).
-    body_text = getattr(page, "text", None)
-    if body_text:
-        return body_text
-    body_bytes = getattr(page, "body", None)
-    if body_bytes:
-        try:
-            return body_bytes.decode("utf-8", "replace")
-        except Exception:
-            return None
-    return None
-
-
-async def fetch_text(url: str, **kwargs: Any) -> Optional[str]:
-    """Return cleanly-extracted body text from the page, or None.
-
-    Uses Scrapling's Selector (~1679× faster than BeautifulSoup
-    html.parser) to walk the body. Prefers <main> when present,
-    falls back to <body>, then the whole page.
-    """
-    page = await fetch_page(url, **kwargs)
-    if page is None or getattr(page, "status", None) != 200:
-        return None
     try:
-        for selector in ("main", "article", "body"):
-            nodes = page.css(selector)
-            if nodes:
-                text = nodes[0].get_all_text() or ""
-                text = text.strip()
-                if text:
-                    return text
-        # Final fallback: raw text
-        raw = getattr(page, "text", None) or ""
-        return raw.strip() or None
-    except Exception as e:
-        logger.warning("fetch_text extraction failed for %s: %s", url, e)
+        response = await fetch_public_as_browser(url, timeout=timeout)
+    except FetchFailed as e:
+        logger.warning("fetch failed for %s: %s", url, e)
         return None
+    if response.status_code != 200:
+        logger.debug("fetch_html non-200 for %s: status=%s", url, response.status_code)
+        return None
+    return response.text or None
 
 
-async def fetch_markdown(url: str, **kwargs: Any) -> Optional[str]:
-    """Return markdown-formatted page content via markdownify, or None on failure."""
-    html = await fetch_html(url, **kwargs)
+def page_text(html: str) -> str:
+    """Text of <main>, else <article>, else <body>. Empty when the page has
+    none, as when it is built by JavaScript."""
+    page = Selector(content=html)
+    for selector in ("main", "article", "body"):
+        nodes = page.css(selector)
+        if nodes:
+            text = (nodes[0].get_all_text() or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def without_scripts(html: str) -> str:
+    """`html` without its <script> and <style> elements and what is in them.
+
+    Markdown converters that are told to strip a tag keep the text inside it,
+    so this comes before conversion.
+    """
+    if not html.strip():
+        return ""
+    # Bytes, because lxml refuses a string that declares its own encoding.
+    parser = lxml_html.HTMLParser(encoding="utf-8")
+    root = lxml_html.document_fromstring(html.encode("utf-8", "replace"), parser=parser)
+    for element in root.xpath("//script|//style"):
+        element.drop_tree()
+    return lxml_html.tostring(root, encoding="unicode")
+
+
+async def fetch_text(url: str, *, timeout: int = DEFAULT_TIMEOUT) -> str | None:
+    """Return the text of the page's main part, or None."""
+    html = await fetch_html(url, timeout=timeout)
     if not html:
         return None
-    from markdownify import markdownify as md
-
     try:
-        return md(html, strip=["script", "style", "nav", "footer", "header"]).strip()
-    except Exception as e:
-        logger.warning("markdownify conversion failed for %s: %s", url, e)
+        return page_text(html) or None
+    except (ValueError, RecursionError, etree.LxmlError) as e:
+        logger.warning("fetch_text extraction failed for %s: %s", url, e)
         return None

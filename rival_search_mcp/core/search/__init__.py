@@ -1,18 +1,16 @@
-#!/usr/bin/env python3
 """
 Multi-engine web search package for RivalSearchMCP.
 
-Callers import engines through `src.tools.multi_search.MultiSearchOrchestrator`
-(the tool-layer entry point). The symbols re-exported here exist for tests
-and for any caller that wants direct access to a single engine.
+`rival_search_mcp.tools.multi_search.MultiSearchOrchestrator` runs all three
+engines together. The symbols re-exported here are for callers that want a
+single engine.
 """
 
 from .core import BaseSearchEngine, MultiSearchResult
-from .engines import DuckDuckGoSearchEngine, YahooSearchEngine
+from .engines import DuckDuckGoSearchEngine
 
 __all__ = [
     "BaseSearchEngine",
-    "MultiSearchResult",
     "DuckDuckGoSearchEngine",
-    "YahooSearchEngine",
+    "MultiSearchResult",
 ]

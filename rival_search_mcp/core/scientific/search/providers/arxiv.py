@@ -7,14 +7,17 @@ physics, quant-bio, quant-fin, stats, and EESS.
 """
 
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import httpx
 
 from rival_search_mcp.logging.logger import logger
 
+from ...sources import SourceError
+
 _ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
-_ARXIV_API = "http://export.arxiv.org/api/query"
+_ARXIV_API = "https://export.arxiv.org/api/query"
+_MAX_PAGE = 200
 
 
 class ArXivProvider:
@@ -33,83 +36,48 @@ class ArXivProvider:
         limit: int = 20,
         sort_by: str = "relevance",
         sort_order: str = "descending",
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
+        """Preprints matching `query`. Raises SourceError."""
         params = {
             "search_query": query,
             "start": 0,
-            "max_results": min(limit, 200),
+            "max_results": min(limit, _MAX_PAGE),
             "sortBy": sort_by,
             "sortOrder": sort_order,
         }
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                r = await client.get(_ARXIV_API, params=params)
-                if r.status_code != 200:
-                    logger.warning("arXiv returned %s for %r", r.status_code, query)
-                    return []
-                papers = self._parse(r.text, limit)
-                logger.info("arxiv: %d papers for %r", len(papers), query)
-                return papers
-        except httpx.HTTPError as e:
-            logger.warning("arxiv network error: %s", e)
-            return []
-        except Exception:
-            logger.exception("arxiv unexpected error")
-            return []
+        async with httpx.AsyncClient(
+            headers=self.headers, timeout=30.0, follow_redirects=True
+        ) as client:
+            r = await client.get(_ARXIV_API, params=params)
+            if r.status_code != 200:
+                raise SourceError(f"HTTP {r.status_code}")
+            papers = self._parse(r.text, limit)
+            logger.info("arxiv: %d papers for %r", len(papers), query)
+            return papers
 
-    def _parse(self, xml_content: str, limit: int) -> List[Dict[str, Any]]:
-        try:
-            root = ET.fromstring(xml_content)
-        except ET.ParseError as e:
-            logger.warning("arxiv XML parse failed: %s", e)
-            return []
+    def _parse(self, xml_content: str, limit: int) -> list[dict[str, Any]]:
+        root = ET.fromstring(xml_content)
 
-        papers: List[Dict[str, Any]] = []
+        papers: list[dict[str, Any]] = []
         for entry in root.findall("atom:entry", _ATOM_NS)[:limit]:
-            try:
-                title = _text(entry.find("atom:title", _ATOM_NS))
-                url = _text(entry.find("atom:id", _ATOM_NS))
-                abstract = _text(entry.find("atom:summary", _ATOM_NS))
-                published = _text(entry.find("atom:published", _ATOM_NS))
-                authors = [
-                    {"name": _text(a.find("atom:name", _ATOM_NS))}
-                    for a in entry.findall("atom:author", _ATOM_NS)
-                ]
-                authors = [a for a in authors if a["name"]]
-                papers.append(
-                    {
-                        "title": title,
-                        "authors": authors,
-                        "abstract": abstract,
-                        "url": url,
-                        "year": published[:4] if published else None,
-                        "source": "arxiv",
-                        "paperId": url.rsplit("/", 1)[-1] if url else None,
-                    }
-                )
-            except Exception as e:
-                logger.debug("arxiv entry parse failed: %s", e)
+            url = _text(entry.find("atom:id", _ATOM_NS))
+            published = _text(entry.find("atom:published", _ATOM_NS))
+            authors = [
+                {"name": _text(a.find("atom:name", _ATOM_NS))}
+                for a in entry.findall("atom:author", _ATOM_NS)
+            ]
+            papers.append(
+                {
+                    "title": _text(entry.find("atom:title", _ATOM_NS)),
+                    "authors": [a for a in authors if a["name"]],
+                    "abstract": _text(entry.find("atom:summary", _ATOM_NS)),
+                    "url": url,
+                    "year": published[:4] if published else None,
+                    "source": "arxiv",
+                    "paperId": url.rsplit("/", 1)[-1] if url else None,
+                }
+            )
         return papers
-
-    async def get_paper_details(self, paper_id: str) -> Optional[Dict[str, Any]]:
-        params = {"id_list": paper_id}
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                r = await client.get(_ARXIV_API, params=params)
-                if r.status_code != 200:
-                    return None
-                papers = self._parse(r.text, 1)
-                return papers[0] if papers else None
-        except Exception:
-            logger.exception("arxiv get_paper_details failed")
-            return None
-
-    def close(self):
-        """Nothing to close; AsyncClient is used per-call."""
 
 
 def _text(elem) -> str:

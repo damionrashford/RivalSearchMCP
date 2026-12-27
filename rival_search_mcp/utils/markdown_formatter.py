@@ -2,40 +2,148 @@
 Utilities for formatting tool outputs as clean markdown.
 """
 
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+import re
+from datetime import UTC, datetime
+from typing import Any
+
+from rival_search_mcp.core.quality import summarize_quality
+
+_FENCE_RUN = re.compile(r"`{3,}|~{3,}")
 
 
-def format_social_media_markdown(query: str, results: Dict[str, Any]) -> str:
+def _defuse(text: Any) -> str:
+    """Stop external text from opening a code fence or an HTML comment, which
+    would swallow the rest of the report."""
+    escaped = _FENCE_RUN.sub(lambda m: "".join("\\" + ch for ch in m.group(0)), str(text or ""))
+    return escaped.replace("<!--", "&lt;!--")
+
+
+def _inline(text: Any) -> str:
+    """External text on one line, so it cannot start a block of its own."""
+    return _defuse(" ".join(str(text or "").split()))
+
+
+def _fenced(text: str) -> str:
+    """`text` in a code block whose fence is longer than any fence inside it."""
+    longest = max((len(run) for run in re.findall(r"`{3,}", text)), default=2)
+    fence = "`" * (longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _confidence_line(confidence: dict[str, Any] | None) -> str:
+    if not confidence:
+        return ""
+    level = confidence.get("confidence", "unknown")
+    badge = {"high": "🟢", "medium": "🟡", "low": "🔴", "none": "⚪"}.get(level, "⚪")
+    return (
+        f"**{badge} Confidence:** {level} "
+        f"(mean score {confidence.get('mean_score', 0)}/100, "
+        f"{confidence.get('independent_domains', 0)} independent sources)\n\n"
+    )
+
+
+def _quality_line(item: dict[str, Any]) -> str:
+    quality = item.get("quality")
+    if not quality:
+        return ""
+    line = f"**Quality:** {quality.get('score', 0)}/100 ({quality.get('tier', '?')})"
+    corroboration = (quality.get("signals") or {}).get("corroboration")
+    if corroboration:
+        line += f" · corroborated by {corroboration} other source(s)"
+    return line + "\n\n"
+
+
+def _source_notes(failures: list[dict[str, str]]) -> str:
+    if not failures:
+        return ""
+    lines = "".join(f"- **{f['source']}** could not be read: {f['reason']}\n" for f in failures)
+    return f"## Source notes\n\n{lines}\n"
+
+
+def _paper_and_dataset_sources(items: list[dict[str, Any]]) -> str:
+    """' from a, b' naming the providers that actually returned something."""
+    names = sorted({str(item.get("source", "")).split(":")[0] for item in items} - {""})
+    return f" from {', '.join(names)}" if names else ""
+
+
+def _human_size(size_bytes: float) -> str:
+    size = float(size_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def _reddit_section(posts: list[dict[str, Any]]) -> str:
+    """Archived Reddit posts, each led by its date. The links are not offered
+    for retrieval: Reddit answers that with its login page."""
+    section = (
+        "## Reddit Results\n\n"
+        "Past posts from a public archive, not current threads. Each link is for "
+        "you to open in a browser: retrieving it returns Reddit's login page, not "
+        "the thread.\n\n"
+    )
+    for number, post in enumerate(posts, 1):
+        created = post.get("created_utc")
+        posted = (
+            f"{datetime.fromtimestamp(float(created), tz=UTC):%Y-%m-%d}"
+            if created
+            else "date unknown"
+        )
+        section += f"### {number}. [{posted}] r/{post['subreddit']}: {_inline(post['title'])}\n\n"
+        section += _quality_line(post)
+        section += (
+            f"**Posted:** {posted} | **Score:** {post['score']} | "
+            f"**Comments:** {post['num_comments']} | **Author:** u/{_inline(post['author'])}\n\n"
+        )
+        body = post.get("selftext", "")
+        if body:
+            section += f"{_inline(body[:200])}{'...' if len(body) > 200 else ''}\n\n"
+        section += f"[🔗 Open on Reddit]({post['url']})\n\n---\n\n"
+    return section
+
+
+def format_social_media_markdown(query: str, results: dict[str, Any]) -> str:
     """Format social search results as clean markdown."""
     output = f"# 💬 Social Search Results for: *{query}*\n\n"
 
+    confidence = results.get("_confidence")
+    results = {name: r for name, r in results.items() if name != "_confidence"}
     total_results = sum(r.get("count", 0) for r in results.values())
     platforms = [p for p, r in results.items() if r.get("count", 0) > 0]
 
     output += f"**Found {total_results} results** across {len(platforms)} platforms\n\n"
+    output += _confidence_line(confidence)
+    output += _source_notes(
+        [
+            {"source": name, "reason": r.get("reason", "")}
+            for name, r in results.items()
+            if r.get("status") == "failed"
+        ]
+    )
     output += "---\n\n"
 
     if total_results > 0:
         output += "💡 **Next Steps:**\n"
-        output += "- Use `content_operations` to retrieve full content from discussion URLs\n"
-        output += "- Use `find_conflicts` to surface disagreements between sources\n\n"
+        output += (
+            "- Discussion pages on some sites require sign-in and cannot be retrieved; "
+            "`content_operations` works on links to public pages\n"
+        )
+        output += (
+            '- Use `content_operations(operation="find_conflicts")` to surface '
+            "disagreements between sources\n\n"
+        )
         output += "---\n\n"
 
     if "reddit" in results and results["reddit"].get("results"):
-        output += "## Reddit Results\n\n"
-        for i, post in enumerate(results["reddit"]["results"][:10], 1):
-            output += f"### {i}. r/{post['subreddit']}: {post['title']}\n\n"
-            output += f"**Score:** {post['score']} | **Comments:** {post['num_comments']} | **Author:** u/{post['author']}\n\n"
-            if post.get("selftext"):
-                output += f"{post['selftext'][:200]}...\n\n"
-            output += f"[🔗 View on Reddit]({post['url']})\n\n"
-            output += "---\n\n"
+        output += _reddit_section(results["reddit"]["results"])
 
     if "hackernews" in results and results["hackernews"].get("results"):
         output += "## Hacker News Results\n\n"
-        for i, story in enumerate(results["hackernews"]["results"][:10], 1):
-            output += f"### {i}. {story['title']}\n\n"
+        for i, story in enumerate(results["hackernews"]["results"], 1):
+            output += f"### {i}. {_inline(story['title'])}\n\n"
+            output += _quality_line(story)
             output += f"**Points:** {story['points']} | **Comments:** {story['num_comments']} | **By:** {story['author']}\n\n"
             if story.get("url"):
                 output += f"[🔗 Article]({story['url']}) | "
@@ -44,41 +152,21 @@ def format_social_media_markdown(query: str, results: Dict[str, Any]) -> str:
 
     if "devto" in results and results["devto"].get("results"):
         output += "## Dev.to Results\n\n"
-        for i, article in enumerate(results["devto"]["results"][:10], 1):
-            output += f"### {i}. {article['title']}\n\n"
+        for i, article in enumerate(results["devto"]["results"], 1):
+            output += f"### {i}. {_inline(article['title'])}\n\n"
+            output += _quality_line(article)
             output += f"**By:** {article['user']} | **Reactions:** {article['public_reactions_count']} | **Comments:** {article['comments_count']}\n\n"
             if article.get("description"):
-                output += f"{article['description']}\n\n"
+                output += f"{_inline(article['description'])}\n\n"
             output += f"**Tags:** {', '.join(article['tag_list'][:5])}\n\n"
             output += f"[🔗 Read Article]({article['url']})\n\n"
             output += "---\n\n"
 
-    if "producthunt" in results and results["producthunt"].get("results"):
-        output += "## Product Hunt Results\n\n"
-        for i, product in enumerate(results["producthunt"]["results"][:10], 1):
-            output += f"### {i}. {product['title']}\n\n"
-            if product.get("tagline"):
-                output += f"{product['tagline']}\n\n"
-            if product.get("votes"):
-                output += f"**Upvotes:** {product['votes']}\n\n"
-            output += f"[🔗 View on Product Hunt]({product['url']})\n\n"
-            output += "---\n\n"
-
-    if "medium" in results and results["medium"].get("results"):
-        output += "## Medium Results\n\n"
-        for i, article in enumerate(results["medium"]["results"][:10], 1):
-            output += f"### {i}. {article['title']}\n\n"
-            if article.get("author"):
-                output += f"**By:** {article['author']}\n\n"
-            if article.get("summary"):
-                output += f"{article['summary']}\n\n"
-            output += f"[🔗 Read on Medium]({article['url']})\n\n"
-            output += "---\n\n"
-
     if "stackoverflow" in results and results["stackoverflow"].get("results"):
         output += "## Stack Overflow Results\n\n"
-        for i, q in enumerate(results["stackoverflow"]["results"][:10], 1):
-            output += f"### {i}. {q['title']}\n\n"
+        for i, q in enumerate(results["stackoverflow"]["results"], 1):
+            output += f"### {i}. {_inline(q['title'])}\n\n"
+            output += _quality_line(q)
             stats = (
                 f"**Score:** {q.get('score', 0)} | "
                 f"**Answers:** {q.get('answer_count', 0)} | "
@@ -96,11 +184,12 @@ def format_social_media_markdown(query: str, results: Dict[str, Any]) -> str:
 
     if "bluesky" in results and results["bluesky"].get("results"):
         output += "## Bluesky Results\n\n"
-        for i, post in enumerate(results["bluesky"]["results"][:10], 1):
+        for i, post in enumerate(results["bluesky"]["results"], 1):
             display = post.get("author_display_name") or post.get("author_handle", "")
             handle = post.get("author_handle", "")
-            output += f"### {i}. {display} (@{handle})\n\n"
-            output += f"{post.get('text', '')}\n\n"
+            output += f"### {i}. {_inline(display)} (@{handle})\n\n"
+            output += _quality_line(post)
+            output += f"{_inline(post.get('text', ''))}\n\n"
             output += (
                 f"**♥ {post.get('like_count', 0)} · "
                 f"🔁 {post.get('repost_count', 0)} · "
@@ -112,8 +201,9 @@ def format_social_media_markdown(query: str, results: Dict[str, Any]) -> str:
 
     if "lobsters" in results and results["lobsters"].get("results"):
         output += "## Lobste.rs Results\n\n"
-        for i, story in enumerate(results["lobsters"]["results"][:10], 1):
-            output += f"### {i}. {story['title']}\n\n"
+        for i, story in enumerate(results["lobsters"]["results"], 1):
+            output += f"### {i}. {_inline(story['title'])}\n\n"
+            output += _quality_line(story)
             output += (
                 f"**Score:** {story.get('score', 0)} | "
                 f"**Comments:** {story.get('comments_count', 0)}\n\n"
@@ -121,7 +211,7 @@ def format_social_media_markdown(query: str, results: Dict[str, Any]) -> str:
             if story.get("tags"):
                 output += f"**Tags:** {', '.join(story['tags'][:5])}\n\n"
             if story.get("byline"):
-                output += f"*{story['byline']}*\n\n"
+                output += f"*{_inline(story['byline'])}*\n\n"
             if story.get("url"):
                 output += f"[🔗 Link]({story['url']})"
                 if story.get("comments_url"):
@@ -131,87 +221,53 @@ def format_social_media_markdown(query: str, results: Dict[str, Any]) -> str:
                 output += f"[💬 Discussion]({story['comments_url']})\n\n"
             output += "---\n\n"
 
-    if "lemmy" in results and results["lemmy"].get("results"):
-        output += "## Lemmy Results\n\n"
-        for i, post in enumerate(results["lemmy"]["results"][:10], 1):
-            community = post.get("community", "")
-            output += f"### {i}. {post['title']}"
-            if community:
-                output += f" — *!{community}*"
-            output += "\n\n"
-            output += (
-                f"**Score:** {post.get('score', 0)} | "
-                f"**Comments:** {post.get('comments', 0)} | "
-                f"**By:** {post.get('author', 'unknown')}\n\n"
-            )
-            if post.get("body"):
-                output += f"{post['body'][:200]}\n\n"
-            link = post.get("url") or post.get("ap_id", "")
-            if link:
-                output += f"[🔗 View Post]({link})\n\n"
-            output += "---\n\n"
-
     output += f"*Search completed on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*"
     return output
 
 
 def format_news_markdown(
     query: str,
-    articles: List[Dict[str, Any]],
+    articles: list[dict[str, Any]],
     time_range: str,
-    confidence: Optional[Dict[str, Any]] = None,
+    confidence: dict[str, Any] | None = None,
+    failures: list[dict[str, str]] | None = None,
 ) -> str:
     """Format news aggregation results as clean markdown.
 
     `confidence` is the aggregate summary from
-    ``src.core.quality.summarize_quality``. When present, a
+    ``core.quality.summarize_quality``. When present, a
     trust-signal header is rendered; per-article `quality` blocks are
-    folded into each item's metadata.
+    folded into each item's metadata. `failures` lists the sources that
+    could not be read.
     """
     output = f"# 📰 News Search Results for: *{query}*\n\n"
     output += f"**Found {len(articles)} news articles**\n\n"
     if time_range != "anytime":
         output += f"**Time Range:** {time_range}\n\n"
 
-    if confidence:
-        conf = confidence.get("confidence", "unknown")
-        badge = {"high": "🟢", "medium": "🟡", "low": "🔴", "none": "⚪"}.get(conf, "⚪")
-        output += (
-            f"**{badge} Confidence:** {conf} "
-            f"(mean score {confidence.get('mean_score', 0)}/100, "
-            f"{confidence.get('independent_domains', 0)} independent sources)\n\n"
-        )
-
+    output += _confidence_line(confidence)
+    output += _source_notes(failures or [])
     output += "---\n\n"
 
     if len(articles) > 0:
         output += "💡 **Next Steps:**\n"
         output += "- Use `content_operations` to retrieve full article content\n"
         output += "- Use `document_analysis` if articles link to PDFs\n"
-        output += "- Use `score_sources` to rate the returned URLs\n\n"
+        output += '- Use `content_operations(operation="score")` to rate the returned URLs\n\n'
         output += "---\n\n"
 
     for i, article in enumerate(articles, 1):
-        output += f"## {i}. {article.get('title', 'Untitled')}\n\n"
-
-        # Quality chip for this article
-        q = article.get("quality") or {}
-        if q:
-            output += f"**Quality:** {q.get('score', 0)}/100 ({q.get('tier', '?')})"
-            sig = q.get("signals", {}) or {}
-            corroboration = sig.get("corroboration")
-            if corroboration:
-                output += f" · corroborated by {corroboration} other source(s)"
-            output += "\n\n"
+        output += f"## {i}. {_inline(article.get('title', 'Untitled'))}\n\n"
+        output += _quality_line(article)
 
         if article.get("source"):
-            output += f"**Source:** {article['source']}"
+            output += f"**Source:** {_inline(article['source'])}"
         if article.get("published"):
             output += f" | **Published:** {article['published']}"
         output += "\n\n"
 
         if article.get("description"):
-            output += f"{article['description']}\n\n"
+            output += f"{_inline(article['description'])}\n\n"
 
         output += f"[🔗 Read Article]({article.get('url', '#')})\n\n"
         output += "---\n\n"
@@ -220,24 +276,27 @@ def format_news_markdown(
     return output
 
 
-def format_github_markdown(query: str, repositories: List[Dict[str, Any]]) -> str:
+def format_github_markdown(query: str, repositories: list[dict[str, Any]]) -> str:
     """Format GitHub repository search results as clean markdown."""
     output = f"# 🐙 GitHub Repository Search: *{query}*\n\n"
     output += f"**Found {len(repositories)} repositories**\n\n"
+    if any(repo.get("quality") for repo in repositories):
+        output += _confidence_line(summarize_quality(repositories))
     output += "---\n\n"
 
     if len(repositories) > 0:
         output += "💡 **Next Steps:**\n"
         output += "- Use `content_operations` to retrieve README files from repo URLs\n"
         output += "- Use `map_website` to explore repository documentation\n"
-        output += "- Use `entity_research` for a unified cross-source profile\n\n"
+        output += '- Use `research_topic(mode="entity")` for a unified cross-source profile\n\n'
         output += "---\n\n"
 
     for i, repo in enumerate(repositories, 1):
         output += f"## {i}. {repo.get('name', 'Unknown')}\n\n"
+        output += _quality_line(repo)
 
         if repo.get("description"):
-            output += f"{repo['description']}\n\n"
+            output += f"{_inline(repo['description'])}\n\n"
 
         # Stats
         output += f"**⭐ Stars:** {repo.get('stars', 0)} | "
@@ -251,7 +310,8 @@ def format_github_markdown(query: str, repositories: List[Dict[str, Any]]) -> st
         output += f"**Updated:** {repo.get('updated_at', 'Unknown')}\n\n"
 
         if repo.get("readme"):
-            output += f"**README Preview:**\n```\n{repo['readme'][:300]}...\n```\n\n"
+            preview = _fenced(repo["readme"][:300] + "...")
+            output += f"**README Preview:**\n{preview}\n\n"
 
         output += f"[🔗 View on GitHub]({repo.get('url', '#')})\n\n"
         output += "---\n\n"
@@ -260,19 +320,15 @@ def format_github_markdown(query: str, repositories: List[Dict[str, Any]]) -> st
     return output
 
 
-def format_academic_search_markdown(results: Dict[str, Any]) -> str:
+def format_academic_search_markdown(results: dict[str, Any]) -> str:
     """Format academic search results as clean markdown."""
-    if results.get("status") != "success":
-        return f"❌ **Error:** {results.get('error', 'Unknown error occurred')}"
-
     query = results.get("query", "")
     papers = results.get("results", [])
     metadata = results.get("metadata", {})
 
     output = f"# 🔬 Academic Search Results for: *{query}*\n\n"
-    output += (
-        f"**Found {len(papers)} papers** from {', '.join(metadata.get('sources_searched', []))}\n\n"
-    )
+    output += f"**Found {len(papers)} papers**{_paper_and_dataset_sources(papers)}\n\n"
+    output += _confidence_line(metadata.get("confidence"))
     output += "---\n\n"
 
     if len(papers) > 0:
@@ -284,7 +340,8 @@ def format_academic_search_markdown(results: Dict[str, Any]) -> str:
 
     # Papers
     for i, paper in enumerate(papers, 1):
-        output += f"## {i}. {paper.get('title', 'Untitled')}\n\n"
+        output += f"## {i}. {_inline(paper.get('title', 'Untitled'))}\n\n"
+        output += _quality_line(paper)
 
         # Authors
         authors = paper.get("authors", [])
@@ -304,22 +361,22 @@ def format_academic_search_markdown(results: Dict[str, Any]) -> str:
                     author_str = ", ".join(author_names)
                 else:
                     author_str = ", ".join(author_names[:3]) + " et al."
-                output += f"**Authors:** {author_str}\n\n"
+                output += f"**Authors:** {_inline(author_str)}\n\n"
 
         # Basic info
         info_parts = []
         if paper.get("year"):
             info_parts.append(f"**Year:** {paper.get('year')}")
         if paper.get("venue"):
-            info_parts.append(f"**Venue:** {paper.get('venue')}")
-        if paper.get("citation_count"):
-            info_parts.append(f"**Citations:** {paper.get('citation_count')}")
+            info_parts.append(f"**Venue:** {_inline(paper.get('venue'))}")
+        if paper.get("citationCount"):
+            info_parts.append(f"**Citations:** {paper.get('citationCount')}")
 
         if info_parts:
             output += " | ".join(info_parts) + "\n\n"
 
         # Abstract (truncated if too long)
-        abstract = paper.get("abstract", "")
+        abstract = _inline(paper.get("abstract", ""))
         if abstract:
             if len(abstract) > 500:
                 abstract = abstract[:500] + "..."
@@ -335,15 +392,6 @@ def format_academic_search_markdown(results: Dict[str, Any]) -> str:
         if links:
             output += " | ".join(links) + "\n\n"
 
-        # Citations if available
-        citations = paper.get("citations", {})
-        if citations:
-            output += "**Citations:**\n\n"
-            if citations.get("bibtex"):
-                output += f"```\n{citations['bibtex']}\n```\n\n"
-            if citations.get("apa"):
-                output += f"*{citations['apa']}*\n\n"
-
         output += "---\n\n"
 
     output += f"*Search completed on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*"
@@ -351,31 +399,32 @@ def format_academic_search_markdown(results: Dict[str, Any]) -> str:
     return output.strip()
 
 
-def format_dataset_discovery_markdown(results: Dict[str, Any]) -> str:
+def format_dataset_discovery_markdown(results: dict[str, Any]) -> str:
     """Format dataset discovery results as clean markdown."""
-    if results.get("status") != "success":
-        return f"❌ **Error:** {results.get('error', 'Unknown error occurred')}"
-
     query = results.get("query", "")
     datasets = results.get("datasets", [])
     metadata = results.get("metadata", {})
 
     output = f"# 📊 Dataset Discovery Results for: *{query}*\n\n"
-    output += f"**Found {len(datasets)} datasets** from {', '.join(metadata.get('sources_searched', []))}\n\n"
+    output += f"**Found {len(datasets)} datasets**{_paper_and_dataset_sources(datasets)}\n\n"
+    output += _confidence_line(metadata.get("confidence"))
     output += "---\n\n"
 
     # Datasets
     for i, dataset in enumerate(datasets, 1):
-        output += f"## {i}. {dataset.get('title', 'Untitled Dataset')}\n\n"
+        output += f"## {i}. {_inline(dataset.get('title', 'Untitled Dataset'))}\n\n"
+        output += _quality_line(dataset)
 
-        # Owner/Source
-        owner = dataset.get("owner", "")
+        # Owner/Source (HuggingFace calls the owner "author")
+        owner = _inline(dataset.get("owner_name") or dataset.get("author"))
         source = dataset.get("source", "")
         if owner:
             output += f"**Owner:** {owner} ({source})\n\n"
+        elif source:
+            output += f"**Source:** {source}\n\n"
 
         # Description
-        description = dataset.get("description", "")
+        description = _inline(dataset.get("description", ""))
         if description:
             if len(description) > 300:
                 description = description[:300] + "..."
@@ -383,12 +432,8 @@ def format_dataset_discovery_markdown(results: Dict[str, Any]) -> str:
 
         # Basic info
         info_parts = []
-        if dataset.get("file_formats"):
-            formats = [fmt for fmt in dataset.get("file_formats", []) if fmt]
-            if formats:
-                info_parts.append(f"**Formats:** {', '.join(formats[:3])}")
-        if dataset.get("size"):
-            info_parts.append(f"**Size:** {dataset.get('size')}")
+        if dataset.get("size_bytes"):
+            info_parts.append(f"**Size:** {_human_size(dataset['size_bytes'])}")
         if dataset.get("license"):
             info_parts.append(f"**License:** {dataset.get('license')}")
 
@@ -397,36 +442,27 @@ def format_dataset_discovery_markdown(results: Dict[str, Any]) -> str:
 
         # Stats
         stats_parts = []
-        if dataset.get("download_count") is not None:
-            stats_parts.append(f"📥 {dataset.get('download_count')} downloads")
-        if dataset.get("upvote_count") is not None:
-            stats_parts.append(f"👍 {dataset.get('upvote_count')} upvotes")
+        downloads = dataset.get("download_count", dataset.get("downloads"))
+        if downloads is not None:
+            stats_parts.append(f"📥 {downloads} downloads")
+        if dataset.get("vote_count") is not None:
+            # Zenodo's figure under this key is its unique view count.
+            label = "👀 {} views" if source == "zenodo" else "👍 {} upvotes"
+            stats_parts.append(label.format(dataset["vote_count"]))
+        if dataset.get("likes") is not None:
+            stats_parts.append(f"❤ {dataset['likes']} likes")
 
         if stats_parts:
             output += " | ".join(stats_parts) + "\n\n"
 
-        # Links
-        links = []
         if dataset.get("url"):
-            links.append(f"[🔗 View Dataset]({dataset.get('url')})")
-        if dataset.get("download_url"):
-            links.append(f"[⬇️ Download]({dataset.get('download_url')})")
-
-        if links:
-            output += " | ".join(links) + "\n\n"
+            output += f"[🔗 View Dataset]({dataset['url']})\n\n"
 
         # Tags
         tags = dataset.get("tags", [])
         if tags:
-            tag_str = " ".join(f"`{tag}`" for tag in tags[:5])
+            tag_str = " ".join(f"`{_inline(tag)}`" for tag in tags[:5])
             output += f"**Tags:** {tag_str}\n\n"
-
-        # Metadata if available
-        dataset_metadata = dataset.get("metadata", {})
-        if dataset_metadata and dataset_metadata.get("columns"):
-            columns = dataset_metadata.get("columns", [])
-            if columns:
-                output += f"**Columns:** {', '.join(columns[:10])}{'...' if len(columns) > 10 else ''}\n\n"
 
         output += "---\n\n"
 
@@ -435,58 +471,56 @@ def format_dataset_discovery_markdown(results: Dict[str, Any]) -> str:
     return output.strip()
 
 
-def format_multi_search_markdown(results: Dict[str, Any]) -> str:
-    """Format multi-search results as clean markdown."""
-    # Check for error status
-    if results.get("status") == "error" or "error" in results:
-        return f"❌ **Error:** {results.get('error', 'Unknown error occurred')}"
+_DESCRIPTION_CHARS = 200
 
-    query = results.get("query", results.get("summary", {}).get("query", ""))
-    results_data = results.get("results", {})
 
-    output = f"# 🔍 Search Results for: *{query}*\n\n"
+def format_multi_search_markdown(results: dict[str, Any]) -> str:
+    """Format web search results: one merged, de-duplicated list, then which
+    engines answered and which could not be read."""
+    summary = results.get("summary", {})
+    query = results.get("query") or summary.get("query", "")
+    merged = results.get("merged_results", [])
+    answered = sorted(
+        name for name, data in results.get("results", {}).items() if data.get("status") == "success"
+    )
 
-    total_results = 0
-    successful_engines = 0
-    for engine, engine_data in results_data.items():
-        if engine_data.get("status") == "success":
-            count = engine_data.get("count", 0)
-            total_results += count
-            successful_engines += 1
-            output += f"**{engine.title()}:** {count} results\n"
-
-    output += f"\n**Total Results:** {total_results} from {successful_engines} engines\n\n"
+    output = f"# 🔍 Search Results for: *{_inline(query)}*\n\n"
+    output += f"**Total Results:** {len(merged)} unique, from {len(answered)} engine(s)"
+    if answered:
+        output += f" ({', '.join(answered)})"
+    output += "\n\n"
+    output += _confidence_line(summary.get("confidence"))
     output += "---\n\n"
 
-    # Results by engine
-    for engine, engine_data in results_data.items():
-        if engine_data.get("status") == "success" and engine_data.get("results"):
-            output += f"## {engine.title()} Results\n\n"
+    for position, result in enumerate(merged, 1):
+        output += f"### {position}. {_inline(result.get('title') or 'Untitled')}\n\n"
 
-            for i, result in enumerate(engine_data["results"], 1):
-                title = result.get("title", "Untitled")
-                url = result.get("url", "")
-                description = result.get("description", "")
+        description = _inline(result.get("description"))
+        if len(description) > _DESCRIPTION_CHARS:
+            description = description[:_DESCRIPTION_CHARS] + "..."
+        if description:
+            output += f"{description}\n\n"
 
-                output += f"### {i}. {title}\n\n"
+        output += _quality_line(result)
 
-                if description:
-                    # Truncate description if too long
-                    if len(description) > 200:
-                        description = description[:200] + "..."
-                    output += f"{description}\n\n"
+        # Present only when the caller asked for extract_content.
+        excerpt = result.get("excerpt")
+        if excerpt:
+            output += f"**Excerpt:**\n\n{_fenced(excerpt)}\n\n"
 
-                if url:
-                    output += f"[🔗 Visit Page]({url})\n\n"
+        url = result.get("url")
+        if url:
+            output += f"[🔗 Visit Page]({url}) · via {result.get('engine', 'unknown')}\n\n"
 
-                output += "---\n\n"
+        output += "---\n\n"
 
+    output += _source_notes(results.get("failed_sources", []))
     output += f"*Search completed on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*"
 
     return output.strip()
 
 
-def format_research_analysis_markdown(results: Dict[str, Any], tool_name: str = "Research") -> str:
+def format_research_analysis_markdown(results: dict[str, Any], tool_name: str = "Research") -> str:
     """Format research/analysis results as clean markdown."""
     if results.get("status") != "success":
         return f"❌ **Error:** {results.get('error', 'Unknown error occurred')}"
@@ -497,14 +531,14 @@ def format_research_analysis_markdown(results: Dict[str, Any], tool_name: str = 
     # Summary
     summary = results.get("summary", "")
     if summary:
-        output += f"## Summary\n\n{summary}\n\n"
+        output += f"## Summary\n\n{_defuse(summary)}\n\n"
 
     # Key findings
     findings = results.get("key_findings", [])
     if findings:
         output += "## Key Findings\n\n"
         for i, finding in enumerate(findings, 1):
-            output += f"{i}. {finding}\n"
+            output += f"{i}. {_inline(finding)}\n"
         output += "\n"
 
     # Sources
@@ -512,19 +546,13 @@ def format_research_analysis_markdown(results: Dict[str, Any], tool_name: str = 
     if sources:
         output += "## Sources\n\n"
         for i, source in enumerate(sources, 1):
-            title = source.get("title", "Untitled")
+            title = _inline(source.get("title", "Untitled"))
             url = source.get("url", "")
             if url:
                 output += f"{i}. [{title}]({url})\n"
             else:
                 output += f"{i}. {title}\n"
         output += "\n"
-
-    # AI Insights (special handling)
-    ai_insights = results.get("ai_insights")
-    if ai_insights:
-        output += "## 🤖 AI Insights\n\n"
-        output += f"{ai_insights}\n\n"
 
     # Additional sections
     for section_name, section_data in results.items():
@@ -535,22 +563,22 @@ def format_research_analysis_markdown(results: Dict[str, Any], tool_name: str = 
             "key_findings",
             "sources",
             "timestamp",
-            "ai_insights",  # Already handled above
         ]:
             if isinstance(section_data, list) and section_data:
                 output += f"## {section_name.replace('_', ' ').title()}\n\n"
                 for item in section_data:
-                    output += f"- {item}\n"
+                    output += f"- {_inline(item)}\n"
                 output += "\n"
             elif isinstance(section_data, str) and section_data:
-                output += f"## {section_name.replace('_', ' ').title()}\n\n{section_data}\n\n"
+                heading = section_name.replace("_", " ").title()
+                output += f"## {heading}\n\n{_defuse(section_data)}\n\n"
 
     output += f"*Analysis completed on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*"
 
     return output.strip()
 
 
-def format_traversal_markdown(results: Dict[str, Any]) -> str:
+def format_traversal_markdown(results: dict[str, Any]) -> str:
     """Format website traversal results as clean markdown."""
     if not results.get("success"):
         return f"❌ **Error:** {results.get('summary', 'Unknown error occurred')}"
@@ -572,14 +600,14 @@ def format_traversal_markdown(results: Dict[str, Any]) -> str:
         depth = page.get("depth", 0)
         content = page.get("content", "")
 
-        output += f"## {i}. {title}\n\n"
+        output += f"## {i}. {_inline(title)}\n\n"
         output += f"**URL:** [{page_url}]({page_url})\n"
         output += f"**Depth:** {depth}\n\n"
 
         # Content preview (first 500 chars)
         if content:
             preview = content[:500] + "..." if len(content) > 500 else content
-            output += f"**Content Preview:**\n\n{preview}\n\n"
+            output += f"**Content Preview:**\n\n{_fenced(preview)}\n\n"
 
         output += "---\n\n"
 
@@ -593,97 +621,7 @@ def format_traversal_markdown(results: Dict[str, Any]) -> str:
     return output.strip()
 
 
-def format_trends_markdown(results: Dict[str, Any]) -> str:
-    """Format Google Trends results as clean markdown."""
-    if not results.get("success"):
-        return f"❌ **Error:** {results.get('error', 'Unknown error occurred')}"
-
-    output = "# 📈 Google Trends Analysis\n\n"
-
-    # Handle different result types
-    if "data" in results:
-        data = results["data"]
-        if isinstance(data, list) and data:
-            output += "## Trends Data\n\n"
-            output += "| Date | Value |\n"
-            output += "|------|-------|\n"
-            for row in data[:20]:  # Limit to 20 rows for readability
-                if isinstance(row, dict):
-                    date = row.get("date", row.get("time", ""))
-                    value = row.get(
-                        "value", row.get(list(row.keys())[1] if len(row) > 1 else "value", "")
-                    )
-                    output += f"| {date} | {value} |\n"
-            if len(data) > 20:
-                output += f"\n*Showing first 20 of {len(data)} entries*\n"
-            output += "\n"
-
-    if "related_queries" in results:
-        output += "## Related Queries\n\n"
-        queries = results["related_queries"]
-        if queries:
-            for query_type, query_data in queries.items():
-                if query_data:
-                    output += f"### {query_type.replace('_', ' ').title()}\n\n"
-                    if isinstance(query_data, list):
-                        for item in query_data[:10]:
-                            output += f"- {item}\n"
-                    output += "\n"
-
-    if "related_topics" in results:
-        output += "## Related Topics\n\n"
-        topics = results["related_topics"]
-        if topics:
-            for topic_type, topic_data in topics.items():
-                if topic_data:
-                    output += f"### {topic_type.replace('_', ' ').title()}\n\n"
-                    if isinstance(topic_data, list):
-                        for item in topic_data[:10]:
-                            output += f"- {item}\n"
-                    output += "\n"
-
-    if "interest_by_region" in results:
-        output += "## Interest by Region\n\n"
-        regions = results["interest_by_region"]
-        if isinstance(regions, list) and regions:
-            output += "| Region | Interest |\n"
-            output += "|--------|----------|\n"
-            for row in regions[:15]:
-                if isinstance(row, dict):
-                    region = row.get("geoName", row.get("region", ""))
-                    interest = row.get("value", row.get("interest", ""))
-                    output += f"| {region} | {interest} |\n"
-            output += "\n"
-
-    if "trending_searches" in results:
-        output += "## Trending Searches\n\n"
-        trending = results["trending_searches"]
-        if trending:
-            for item in trending[:10]:
-                output += f"- {item}\n"
-            output += "\n"
-
-    if "interest_over_time" in results:
-        output += "## Interest Over Time\n\n"
-        time_data = results["interest_over_time"]
-        if isinstance(time_data, list) and time_data:
-            output += "| Date | Interest |\n"
-            output += "|------|----------|\n"
-            for row in time_data[:20]:
-                if isinstance(row, dict):
-                    date = row.get("date", "")
-                    interest = row.get(list(row.keys())[1] if len(row) > 1 else "interest", "")
-                    output += f"| {date} | {interest} |\n"
-            if len(time_data) > 20:
-                output += f"\n*Showing first 20 of {len(time_data)} entries*\n"
-            output += "\n"
-
-    output += f"*Analysis completed on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*"
-
-    return output.strip()
-
-
-def format_document_markdown(result: Dict[str, Any], summary_length: int = 500) -> str:
+def format_document_markdown(result: dict[str, Any], summary_length: int = 500) -> str:
     """Format document analysis results as clean markdown."""
     doc_type = result.get("document_type", "document").upper()
     output = f"# 📄 Document Analysis ({doc_type})\n\n"
@@ -734,7 +672,7 @@ def format_document_markdown(result: Dict[str, Any], summary_length: int = 500) 
         text = result["text"]
         preview = text[:summary_length] if len(text) > summary_length else text
         output += "## Text Content Preview\n\n"
-        output += f"```\n{preview}\n```\n\n"
+        output += f"{_fenced(preview)}\n\n"
         if len(text) > summary_length:
             output += f"*Showing first {summary_length} characters of {len(text)} total*\n\n"
 
