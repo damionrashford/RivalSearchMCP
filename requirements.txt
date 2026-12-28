@@ -23,9 +23,7 @@ attrs==26.1.0
     #   jsonschema-path
     #   referencing
 beartype==0.23.1
-    # via
-    #   fastmcp-slim
-    #   py-key-value-aio
+    # via py-key-value-aio
 beautifulsoup4==4.15.0
     # via markdownify
 browserforge==2.1.0

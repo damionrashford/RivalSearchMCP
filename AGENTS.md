@@ -11,7 +11,7 @@ It is hosted at `https://RivalSearchMCP.fastmcp.app/mcp` and can also be run loc
 ## Commands
 
 ```bash
-uv sync --extra dev                      # install (Python 3.11+)
+uv sync --extra dev                      # install (Python 3.11 to 3.14)
 fastmcp run                              # run from fastmcp.json (HTTP on 127.0.0.1:8000)
 fastmcp run server.py                    # run over stdio
 fastmcp inspect server.py                # list tools, prompts and resources

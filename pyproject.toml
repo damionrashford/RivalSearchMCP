@@ -3,7 +3,8 @@ name = "rivalsearchmcp"
 version = "1.0.0"
 description = "Advanced web research and content discovery MCP server"
 readme = "README.md"
-requires-python = ">=3.11"
+# onnxruntime has no wheel for 3.15.
+requires-python = ">=3.11,<3.15"
 dependencies = [
     "httpx>=0.25.0",
     "lxml>=5.0",

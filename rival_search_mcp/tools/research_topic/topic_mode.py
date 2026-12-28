@@ -72,9 +72,7 @@ async def _search(topic: str, max_sources: int) -> list[str]:
     Each engine has its own deadline and one failing does not fail the step:
     from some networks only one of them answers at all.
     """
-    found = await MultiSearchOrchestrator().search_all_engines(
-        query=topic, num_results=max_sources
-    )
+    found = await MultiSearchOrchestrator().search_all_engines(query=topic, num_results=max_sources)
     urls = _top_urls(found["results"], max_sources)
     if urls:
         return urls
