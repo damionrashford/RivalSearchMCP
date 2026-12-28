@@ -7,8 +7,6 @@ import asyncio
 from typing import Any
 
 import httpx
-from curl_cffi import CurlError
-from scrapling.fetchers import AsyncFetcher
 
 from rival_search_mcp.core.fetch.public_fetch import BlockedDestination
 from rival_search_mcp.logging.logger import logger
@@ -22,8 +20,6 @@ CONCURRENT_PAGE_READS = 8
 CLIENT_HEADERS = {
     "User-Agent": "RivalSearchMCP/1.0 (+https://github.com/damionrashford/RivalSearchMCP)"
 }
-
-UNREADABLE_PAGE = "no readable results on the page (blocked or layout changed)"
 
 
 class SearchEngineError(Exception):
@@ -146,19 +142,6 @@ class BaseSearchEngine:
             logger.warning("%s returned %s", self.name, response.status_code)
             raise SearchEngineError(f"HTTP {response.status_code}")
         return response
-
-    async def _get(self, url: str, **kwargs: Any) -> Any:
-        """Request one of the engine's own fixed-host pages as a browser."""
-        try:
-            page = await AsyncFetcher.get(url, **kwargs)
-        except CurlError as e:
-            logger.error("%s fetch failed: %s", self.name, e)
-            raise SearchEngineError(f"request failed ({type(e).__name__})") from e
-
-        if page.status != 200:
-            logger.warning("%s returned %s", self.name, page.status)
-            raise SearchEngineError(f"HTTP {page.status}")
-        return page
 
     async def _add_page_content(self, results: list[MultiSearchResult], seconds: float) -> None:
         """Read the result pages concurrently, for `seconds` in all. A page that

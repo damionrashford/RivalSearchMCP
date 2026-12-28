@@ -176,7 +176,7 @@ async def test_news_block_page_is_a_failure_not_an_empty_feed(web):
     _, failures = await NewsAggregator().collect_news("q")
     reasons = {f["source"]: f["reason"] for f in failures}
     assert reasons["google_news"] == "unreadable feed"
-    assert reasons["duckduckgo_news"] == "unreadable response"
+    assert reasons["duckduckgo_news"].startswith("no readable results on the page")
     assert "bing_news" not in reasons
 
 

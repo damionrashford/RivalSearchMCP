@@ -10,8 +10,8 @@ Sources:
                     with stealthy_headers -- httpx gets 0 items because Bing
                     TLS-fingerprints plain-Python clients). The publisher is in
                     each item's <News:Source> element.
-  - duckduckgo_news -> html.duckduckgo.com scrape  (Scrapling AsyncFetcher,
-                    as the web engine: httpx gets HTTP 202 and an empty page)
+  - duckduckgo_news -> html.duckduckgo.com scrape, through the same request
+                    function and cool-down as the web engine
 
 Sources that have a freshness filter take `time_range` ("day" / "week" /
 "month" / "anytime") through their own parameter. DuckDuckGo News has none.
@@ -28,9 +28,12 @@ import feedparser
 import httpx
 from curl_cffi import CurlError
 from scrapling.fetchers import AsyncFetcher
-from scrapling.parser import Selector
 
 from rival_search_mcp.core.search.core.multi_engines import node_text
+from rival_search_mcp.core.search.engines.duckduckgo.duckduckgo_request import (
+    DuckDuckGoUnavailable,
+    duckduckgo_results_page,
+)
 from rival_search_mcp.core.search.redirects import unwrap_redirect
 from rival_search_mcp.core.social.errors import SourceFailed, failure_reason, reports_failure
 from rival_search_mcp.logging.logger import logger
@@ -223,12 +226,12 @@ class NewsAggregator:
         # we append "news" as a keyword and scrape general results. Kept as a
         # broad fallback so queries that no structured source indexes still hit
         # something.
-        url = f"https://html.duckduckgo.com/html/?q={quote_plus(query + ' news')}"
-        # DDG answers a client it takes for a bot with 202 and no results.
-        page = await _get_as_browser(url)
-        sel = Selector(content=page.body.decode("utf-8", "replace"))
+        try:
+            page = await duckduckgo_results_page(f"{query} news")
+        except DuckDuckGoUnavailable as e:
+            raise SourceFailed(str(e)) from e
         out: list[dict[str, Any]] = []
-        for a_el in sel.css("a.result__a"):
+        for a_el in page.css("a.result__a"):
             if len(out) >= max_results:
                 break
             title = node_text(a_el)
@@ -245,7 +248,5 @@ class NewsAggregator:
                     "platform": "duckduckgo_news",
                 }
             )
-        if not out and not sel.css(".no-results, .result--no-result"):
-            raise SourceFailed("unreadable response")
         logger.info("duckduckgo_news: %d for %r", len(out), query)
         return out

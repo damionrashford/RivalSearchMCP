@@ -1,43 +1,29 @@
-"""
-DuckDuckGo web search via html.duckduckgo.com.
-
-The search-page request at html.duckduckgo.com is fronted by DDG's
-anti-bot layer, which returns HTTP 202 + an empty results page to
-plain httpx (Python's default TLS fingerprint is not a browser).
-Scrapling's AsyncFetcher with stealthy_headers=True sends a real browser
-fingerprint and a realistic header set, so DDG serves the normal results
-HTML.
-
-A blocked request gets an anomaly page, usually with HTTP 202. A search with
-no hits is a single div.result--no-result card.
-"""
+"""DuckDuckGo web search. `duckduckgo_request` is how the page is asked for."""
 
 from datetime import datetime
-from urllib.parse import urlencode
 
 from ...core.multi_engines import (
-    UNREADABLE_PAGE,
     BaseSearchEngine,
     MultiSearchResult,
     SearchEngineError,
     node_text,
 )
 from ...redirects import unwrap_redirect
+from .duckduckgo_request import DuckDuckGoUnavailable, duckduckgo_results_page
 
 
 class DuckDuckGoSearchEngine(BaseSearchEngine):
-    """DuckDuckGo search via html.duckduckgo.com (Scrapling-powered)."""
+    """DuckDuckGo search via html.duckduckgo.com."""
 
     def __init__(self):
         super().__init__("DuckDuckGo", "https://duckduckgo.com")
-        self.search_url = "https://html.duckduckgo.com/html/"
 
     async def _search_results(self, query: str, num_results: int) -> list[MultiSearchResult]:
-        """Query html.duckduckgo.com via Scrapling and parse result cards."""
-        page = await self._get(
-            f"{self.search_url}?{urlencode({'q': query})}",
-            stealthy_headers=True,
-        )
+        """Ask for the result page and parse its cards."""
+        try:
+            page = await duckduckgo_results_page(query)
+        except DuckDuckGoUnavailable as e:
+            raise SearchEngineError(str(e)) from e
 
         results: list[MultiSearchResult] = []
         cards = page.css("div.result")
@@ -66,8 +52,6 @@ class DuckDuckGoSearchEngine(BaseSearchEngine):
                 )
             )
 
-        if results:
-            return results
-        if page.css(".no-results, .result--no-result"):
-            return []
-        raise SearchEngineError(UNREADABLE_PAGE)
+        if not results and page.css("a.result__a"):
+            raise SearchEngineError("result cards could not be read (layout changed)")
+        return results

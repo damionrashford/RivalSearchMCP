@@ -71,6 +71,8 @@ tests/                        offline tests at the top level, live tests in test
 
 **Sources.** Every source answers without credentials. Before adding one, call it for real, from the deployed format (`scripts/deployed_format_check.py`), and keep it only if it answers reliably within its deadline. A source that needs a key, or that degrades results for anonymous clients, does not belong here.
 
+**DuckDuckGo.** Ask it only through `core/search/engines/duckduckgo/duckduckgo_request.py`. It limits each address, and a cloud host's address gets very few searches; changing headers does not help with that (the full browser header set it also requires is already sent). After a refusal that module sends nothing until a pause ends, and web and news searches share the pause. Do not retry around it, and do not let a tool depend on DuckDuckGo alone.
+
 **The skill.** `skills/rival-search-mcp/SKILL.md` is written by hand to the [Agent Skills specification](https://agentskills.io/specification). `references/tools.md` and `scripts/cli.py` are generated from the server. After changing any tool's name, parameters, defaults or description, run `python scripts/build_skill.py`; `tests/test_skill_matches_server.py` fails until you do. If the change affects how an agent should use the tools, update `SKILL.md` too.
 
 ## Adding or changing a tool
