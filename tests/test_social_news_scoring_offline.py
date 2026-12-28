@@ -236,6 +236,28 @@ async def test_google_news_is_judged_and_deduplicated_by_its_publisher(web):
     assert len(found) == 1
 
 
+async def test_news_does_not_count_an_unidentifiable_publisher_as_corroboration(web):
+    google = item(
+        "Kubernetes pricing changes announced for all users",
+        "https://news.google.com/rss/articles/CBMi",
+    ).replace("</item>", '<source url="http://[bad">Unknown</source></item>')
+    web.routes["news.google.com"] = (200, rss(google))
+    web.routes["bing.com/news"] = (
+        200,
+        rss(
+            item("New Kubernetes pricing changes announced", "https://www.reuters.com/a"),
+            item("Customers react to Kubernetes pricing changes", "https://apnews.com/b"),
+        ),
+    )
+
+    text = await call("news_aggregation", {"query": "Kubernetes pricing"})
+
+    assert "**Found 3 news articles**" in text
+    assert "2 independent sources" in text
+    assert "**Quality:** 40/100 (unknown)\n" in text
+    assert text.count("**Quality:** 63/100 (news) · corroborated by 1 other source(s)") == 2
+
+
 async def test_bing_news_is_labelled_with_the_publisher(web):
     namespace = 'xmlns:News="https://www.bing.com/news/search?q=q&amp;format=rss"'
     named = item("A headline", "https://example.org/1").replace(
@@ -576,6 +598,24 @@ def test_one_shared_word_is_not_corroboration():
     )
     counts = [r["quality"]["signals"]["corroboration"] for r in scored]
     assert counts == [0, 1, 1]
+
+
+@pytest.mark.parametrize("bad_url", ["http://[bad", "/relative", ""])
+@pytest.mark.parametrize(
+    "match", [{"title": "Kubernetes pricing changes announced"}, {"doi": "10.1234/example"}]
+)
+def test_unknown_domains_do_not_corroborate_results(bad_url, match):
+    scored = assess_results(
+        [
+            {"url": bad_url, **match},
+            {"url": "https://a.example/1", **match},
+            {"url": "https://b.example/2", **match},
+            {"url": "https://a.example/3", **match},
+        ],
+        skip_bad_urls=True,
+    )
+
+    assert [r["quality"]["signals"]["corroboration"] for r in scored] == [0, 1, 1, 1]
 
 
 def test_a_bad_link_from_a_source_does_not_lose_the_other_results():
