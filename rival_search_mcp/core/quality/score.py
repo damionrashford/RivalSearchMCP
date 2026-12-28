@@ -368,12 +368,15 @@ def _corroboration_map(results: list[dict[str, Any]], hosts: list[str]) -> dict[
 
     out: dict[int, int] = {}
     for i, tok_i in enumerate(tokens):
+        if not domains[i]:
+            out[i] = 0
+            continue  # independence cannot be established without a domain
         supporting: set[str] = set()
         for j, tok_j in enumerate(tokens):
             if i == j:
                 continue
-            if domains[i] and domains[j] == domains[i]:
-                continue  # same domain doesn't count as independent
+            if not domains[j] or domains[j] == domains[i]:
+                continue  # unknown or same domain doesn't count as independent
             if dois[i] and dois[i] == dois[j]:
                 supporting.add(domains[j])
                 continue
