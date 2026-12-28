@@ -10,13 +10,16 @@ coarse tier label that's easy for downstream agents/humans to act on:
                 Lobste.rs), "vendor" (company blogs), "aggregator"
                 (listicles, SEO farms), "unknown"
 
-  freshness     How recent the page is, from any of: provided
-                `published` / `last_modified` field, ISO-date in the
-                result metadata, or None.
+  freshness     How recent the page is, from the publication, update or
+                creation date in the result metadata (ISO, RFC 822, epoch
+                seconds or a bare year), or None.
 
   corroboration How many *other independent domains* in the same
                 result set point to the same fact (based on
-                title/url overlap and shared DOIs).
+                title overlap and shared DOIs).
+
+A result whose `url` is an aggregator's redirect carries the publisher's
+address as `publisher_url`; the domain signals are judged on that.
 
   citations     Normalized citation count for academic sources,
                 social score (HN points, Reddit upvotes) for
@@ -29,15 +32,18 @@ tier is the single most useful one-line summary.
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
-from typing import Any, Dict, Iterable, List, Optional, Set
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from enum import StrEnum
+from typing import Any
 from urllib.parse import urlparse
 
 
-class DomainTier(str, Enum):
+class DomainTier(StrEnum):
     """Coarse trust tier. Ordered roughly by default weight."""
 
     PRIMARY = "primary"
@@ -73,7 +79,7 @@ _PRIMARY_SUFFIXES = (
 )
 _ACADEMIC_SUFFIXES = (".edu", ".ac.uk", ".ac.jp", ".edu.au")
 
-_REFERENCE_DOMAINS: Set[str] = {
+_REFERENCE_DOMAINS: set[str] = {
     "wikipedia.org",
     "developer.mozilla.org",
     "docs.python.org",
@@ -93,7 +99,7 @@ _REFERENCE_DOMAINS: Set[str] = {
     "zenodo.org",
     "dataverse.harvard.edu",
 }
-_NEWS_DOMAINS: Set[str] = {
+_NEWS_DOMAINS: set[str] = {
     "nytimes.com",
     "washingtonpost.com",
     "theguardian.com",
@@ -117,7 +123,7 @@ _NEWS_DOMAINS: Set[str] = {
     "npr.org",
     "propublica.org",
 }
-_COMMUNITY_DOMAINS: Set[str] = {
+_COMMUNITY_DOMAINS: set[str] = {
     "stackoverflow.com",
     "serverfault.com",
     "superuser.com",
@@ -137,7 +143,7 @@ _COMMUNITY_DOMAINS: Set[str] = {
 
 # Classic content-farm / SEO-only domains we down-weight. Only obvious
 # cases -- being in this list costs points, so we keep it conservative.
-_AGGREGATOR_DOMAINS: Set[str] = {
+_AGGREGATOR_DOMAINS: set[str] = {
     "pinterest.com",
     "quora.com",
     "buzzfeed.com",
@@ -158,8 +164,7 @@ def _registered_domain(host: str) -> str:
     .com.au, .ac.uk) and generic TLDs. Falls back to last two labels.
     """
     host = (host or "").lower().strip()
-    if host.startswith("www."):
-        host = host[4:]
+    host = host.removeprefix("www.")
     parts = host.split(".")
     if len(parts) <= 2:
         return host
@@ -169,35 +174,50 @@ def _registered_domain(host: str) -> str:
     return ".".join(parts[-2:])
 
 
+def _checked_host(url: str) -> str:
+    """The URL's host name, or "" when it has none. Raises ValueError."""
+    return urlparse(url).hostname or ""
+
+
+def _host(url: str) -> str:
+    """The URL's host name, or "" when it has none or cannot be parsed."""
+    try:
+        return _checked_host(url)
+    except ValueError:  # e.g. a malformed IPv6 host in a link from a source
+        return ""
+
+
+def _source_url(result: dict[str, Any]) -> str:
+    """The address that says who published a result."""
+    return result.get("publisher_url") or result.get("url") or ""
+
+
+# Checked in this order against the host and its registered domain.
+_TIER_DOMAINS = (
+    (DomainTier.REFERENCE, _REFERENCE_DOMAINS),
+    (DomainTier.NEWS, _NEWS_DOMAINS),
+    (DomainTier.COMMUNITY, _COMMUNITY_DOMAINS),
+    (DomainTier.AGGREGATOR, _AGGREGATOR_DOMAINS),
+)
+
+
 def classify_domain(url: str) -> DomainTier:
     """Return the tier for the registered domain of `url`."""
-    try:
-        host = urlparse(url).hostname or ""
-    except Exception:
-        return DomainTier.UNKNOWN
+    host = _host(url)
     if not host:
         return DomainTier.UNKNOWN
 
-    host = host.lower()
+    # Suffix checks (government / academic). The bare suffix counts too:
+    # who.int itself, not just *.who.int.
+    if host.endswith(_PRIMARY_SUFFIXES) or f".{host}" in _PRIMARY_SUFFIXES:
+        return DomainTier.PRIMARY
+    if host.endswith(_ACADEMIC_SUFFIXES):
+        return DomainTier.ACADEMIC
+
     reg = _registered_domain(host)
-
-    # Suffix checks (government / academic)
-    for suf in _PRIMARY_SUFFIXES:
-        if host.endswith(suf):
-            return DomainTier.PRIMARY
-    for suf in _ACADEMIC_SUFFIXES:
-        if host.endswith(suf):
-            return DomainTier.ACADEMIC
-
-    # Exact / registered-domain membership
-    if reg in _REFERENCE_DOMAINS or host in _REFERENCE_DOMAINS:
-        return DomainTier.REFERENCE
-    if reg in _NEWS_DOMAINS or host in _NEWS_DOMAINS:
-        return DomainTier.NEWS
-    if reg in _COMMUNITY_DOMAINS or host in _COMMUNITY_DOMAINS:
-        return DomainTier.COMMUNITY
-    if reg in _AGGREGATOR_DOMAINS or host in _AGGREGATOR_DOMAINS:
-        return DomainTier.AGGREGATOR
+    for tier, domains in _TIER_DOMAINS:
+        if reg in domains or host in domains:
+            return tier
 
     # Vendor heuristic: subdomain contains "blog" or "docs", or domain
     # is a .com whose host starts with something product-like. Left as
@@ -210,54 +230,80 @@ def classify_domain(url: str) -> DomainTier:
 # ---------------------------------------------------------------------------
 
 _ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# RSS feeds: "Sat, 26 Dec 2026 10:00:00 GMT".
+_RFC822_RE = re.compile(r"^(?:[A-Za-z]{3},\s*)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s")
 _YEAR_RE = re.compile(r"(19|20)\d{2}")
+# Numbers above this are epoch seconds (2001 onwards), not years.
+_SMALLEST_EPOCH = 1e9
+# Full freshness up to the first age, then a straight decline to the floor.
+_FRESH_DAYS = 90
+_STALE_DAYS = 730
+_STALE_SCORE = 0.1
 
 
-def _parse_date(value: Any) -> Optional[datetime]:
-    """Best-effort: ISO string -> datetime."""
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)):
-        # epoch seconds or years
+def _date_from_number(value: float) -> datetime | None:
+    """Epoch seconds or a bare year."""
+    if value > _SMALLEST_EPOCH:
         try:
-            if value > 1e9:
-                return datetime.fromtimestamp(float(value), tz=timezone.utc)
-            if 1900 < value < 2200:
-                return datetime(int(value), 1, 1, tzinfo=timezone.utc)
-        except (ValueError, OSError):
+            return datetime.fromtimestamp(float(value), tz=UTC)
+        except (ValueError, OSError, OverflowError):  # beyond the calendar
             return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    s = str(value).strip()
-    if not s:
-        return None
-    m = _ISO_RE.search(s)
-    if m:
-        try:
-            return datetime.fromisoformat(m.group(0) + "T00:00:00+00:00")
-        except ValueError:
-            pass
-    y = _YEAR_RE.search(s)
-    if y:
-        try:
-            return datetime(int(y.group(0)), 1, 1, tzinfo=timezone.utc)
-        except ValueError:
-            pass
+    if 1900 < value < 2200:
+        return datetime(int(value), 1, 1, tzinfo=UTC)
     return None
 
 
-def _freshness_score(published: Optional[datetime]) -> Optional[float]:
+def _date_from_rfc822(text: str) -> datetime | None:
+    if not _RFC822_RE.match(text):
+        return None
+    parsed = parsedate_to_datetime(text)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _date_from_iso(text: str) -> datetime | None:
+    found = _ISO_RE.search(text)
+    return datetime.fromisoformat(found.group(0) + "T00:00:00+00:00") if found else None
+
+
+def _date_from_year(text: str) -> datetime | None:
+    found = _YEAR_RE.search(text)
+    return datetime(int(found.group(0)), 1, 1, tzinfo=UTC) if found else None
+
+
+# Tried in this order: the most precise reading of a string wins.
+_TEXT_DATE_READERS = (_date_from_rfc822, _date_from_iso, _date_from_year)
+
+
+def _parse_date(value: Any) -> datetime | None:
+    """Best-effort: a date string or epoch number -> aware datetime."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return _date_from_number(value)
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    text = str(value).strip()
+    for read in _TEXT_DATE_READERS:
+        try:
+            parsed = read(text)
+        except (TypeError, ValueError):  # shaped like a date but is not one
+            continue
+        if parsed:
+            return parsed
+    return None
+
+
+def _freshness_score(published: datetime | None) -> float | None:
     """Return 0..1, or None if we can't tell. Linear decay over ~2 years."""
     if published is None:
         return None
-    now = datetime.now(tz=timezone.utc)
+    now = datetime.now(tz=UTC)
     days = max(0, (now - published).days)
-    # Full credit for <90 days, decays linearly to 0 over 2 years.
-    if days <= 90:
+    if days <= _FRESH_DAYS:
         return 1.0
-    if days >= 730:
-        return 0.1
-    return max(0.1, 1.0 - (days - 90) / (730 - 90))
+    if days >= _STALE_DAYS:
+        return _STALE_SCORE
+    return max(_STALE_SCORE, 1.0 - (days - _FRESH_DAYS) / (_STALE_DAYS - _FRESH_DAYS))
 
 
 # ---------------------------------------------------------------------------
@@ -265,22 +311,18 @@ def _freshness_score(published: Optional[datetime]) -> Optional[float]:
 # ---------------------------------------------------------------------------
 
 
-def _citation_score(result: Dict[str, Any]) -> Optional[float]:
+def _citation_score(result: dict[str, Any]) -> float | None:
     """Normalize citation/score signals to 0..1, or None."""
     # Academic
     for k in ("citationCount", "citation_count", "cited_by_count", "is-referenced-by-count"):
         v = result.get(k)
         if isinstance(v, (int, float)) and v >= 0:
-            # log-scaled: 0 -> 0, 10 -> 0.3, 100 -> 0.5, 1000 -> 0.7, 10000 -> 0.9
-            import math
-
+            # log-scaled: 0 -> 0, 10 -> 0.23, 100 -> 0.45, 1000 -> 0.68, 10000 -> 0.91
             return min(0.95, math.log10(max(1.0, float(v))) / 4.4)
     # Social
     for k in ("score", "points", "upvotes", "public_reactions_count", "like_count"):
         v = result.get(k)
         if isinstance(v, (int, float)) and v >= 0:
-            import math
-
             return min(0.8, math.log10(max(1.0, float(v))) / 3.5)
     return None
 
@@ -289,25 +331,44 @@ def _citation_score(result: Dict[str, Any]) -> Optional[float]:
 # Corroboration across a result set
 # ---------------------------------------------------------------------------
 
-_TITLE_STOP = {"the", "a", "an", "of", "in", "on", "to", "for", "and", "or", "is", "are"}
+# Tokens are 4+ characters, so only longer filler words need listing.
+_TITLE_STOP = {
+    "about",
+    "after",
+    "from",
+    "have",
+    "into",
+    "more",
+    "over",
+    "than",
+    "that",
+    "this",
+    "what",
+    "when",
+    "will",
+    "with",
+    "your",
+}
+# Fewer shared words than this is a shared subject, not a shared story.
+_MIN_SHARED_TITLE_WORDS = 3
 
 
-def _title_tokens(title: str) -> Set[str]:
+def _title_tokens(title: str) -> set[str]:
     toks = re.findall(r"[a-z0-9]{4,}", (title or "").lower())
     return {t for t in toks if t not in _TITLE_STOP}
 
 
-def _corroboration_map(results: List[Dict[str, Any]]) -> Dict[int, int]:
-    """For each result index, count *independent other domains* that
-    overlap ≥50% on title tokens or share a DOI. Returns a dict of
-    index -> unique-corroborating-domain-count."""
+def _corroboration_map(results: list[dict[str, Any]], hosts: list[str]) -> dict[int, int]:
+    """For each result index, count *independent other domains* that share
+    a DOI, or at least three significant title words making up half or more
+    of the shorter title. Returns index -> corroborating-domain count."""
     tokens = [_title_tokens(r.get("title", "")) for r in results]
-    domains = [_registered_domain((urlparse(r.get("url", "")).hostname or "")) for r in results]
+    domains = [_registered_domain(host) for host in hosts]
     dois = [(r.get("doi") or "").lower().strip() for r in results]
 
-    out: Dict[int, int] = {}
+    out: dict[int, int] = {}
     for i, tok_i in enumerate(tokens):
-        supporting: Set[str] = set()
+        supporting: set[str] = set()
         for j, tok_j in enumerate(tokens):
             if i == j:
                 continue
@@ -316,10 +377,9 @@ def _corroboration_map(results: List[Dict[str, Any]]) -> Dict[int, int]:
             if dois[i] and dois[i] == dois[j]:
                 supporting.add(domains[j])
                 continue
-            if tok_i and tok_j:
-                overlap = len(tok_i & tok_j) / max(1, min(len(tok_i), len(tok_j)))
-                if overlap >= 0.5:
-                    supporting.add(domains[j])
+            shared = len(tok_i & tok_j)
+            if shared >= _MIN_SHARED_TITLE_WORDS and shared >= min(len(tok_i), len(tok_j)) / 2:
+                supporting.add(domains[j])
         out[i] = len(supporting)
     return out
 
@@ -335,9 +395,10 @@ class QualityScore:
 
     score: int
     tier: DomainTier
-    signals: Dict[str, Any] = field(default_factory=dict)
+    signals: dict[str, Any] = field(default_factory=dict)
 
-    def as_dict(self) -> Dict[str, Any]:
+    def as_dict(self) -> dict[str, Any]:
+        """The form attached to a result."""
         return {
             "score": self.score,
             "tier": self.tier.value,
@@ -357,9 +418,17 @@ _TIER_BASE = {
 }
 
 
+# More corroborating domains than this add nothing to a score.
+_MAX_CORROBORATING = 4
+# The least a result set needs for each confidence level:
+# (mean score, independent domains).
+_HIGH_CONFIDENCE = (65, 3)
+_MEDIUM_CONFIDENCE = (50, 2)
+
+
 def score_url(
     url: str,
-    result: Optional[Dict[str, Any]] = None,
+    result: dict[str, Any] | None = None,
     *,
     corroboration: int = 0,
 ) -> QualityScore:
@@ -373,6 +442,10 @@ def score_url(
         or result.get("published_at")
         or result.get("publication_date")
         or result.get("date")
+        or result.get("updated_at")
+        or result.get("created_at")
+        or result.get("created_utc")
+        or result.get("creation_date")
         or result.get("year")
     )
     fresh = _freshness_score(published)
@@ -385,7 +458,7 @@ def score_url(
         score += (fresh - 0.5) * 20  # fresh=1.0 -> +10, fresh=0.0 -> -10
     if cites is not None:
         score += cites * 16 - 4  # cites=0 -> -4, cites=0.5 -> +4, cites=1 -> +12
-    score += min(corroboration, 4) * 3  # cap at +12 for 4+ corroborating domains
+    score += min(corroboration, _MAX_CORROBORATING) * 3  # up to +12
 
     score = int(max(0, min(100, round(score))))
 
@@ -401,24 +474,31 @@ def score_url(
     )
 
 
-def assess_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def assess_results(
+    results: list[dict[str, Any]], *, skip_bad_urls: bool = False
+) -> list[dict[str, Any]]:
     """Attach a `quality` block to each result, computed with cross-result
     corroboration. Returns a **new** list; the originals are not mutated.
+
+    Raises ValueError for a URL that cannot be parsed, so that a URL the
+    caller typed is reported. With `skip_bad_urls`, for results that came from
+    search sources, such a result is scored as having no domain instead: one
+    bad link must not lose the others.
     """
     if not results:
         return results
-    corr = _corroboration_map(results)
-    out: List[Dict[str, Any]] = []
+    host_of = _host if skip_bad_urls else _checked_host
+    corr = _corroboration_map(results, [host_of(_source_url(r)) for r in results])
+    out: list[dict[str, Any]] = []
     for i, r in enumerate(results):
-        url = r.get("url", "")
-        q = score_url(url, r, corroboration=corr.get(i, 0))
+        q = score_url(_source_url(r), r, corroboration=corr.get(i, 0))
         new = dict(r)
         new["quality"] = q.as_dict()
         out.append(new)
     return out
 
 
-def summarize_quality(results: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+def summarize_quality(results: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Roll up a result set into an aggregate confidence summary."""
     results = list(results)
     if not results:
@@ -431,23 +511,25 @@ def summarize_quality(results: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         }
 
     scores = []
-    tiers: Dict[str, int] = {}
-    domains: Set[str] = set()
+    tiers: dict[str, int] = {}
+    domains: set[str] = set()
     for r in results:
         q = (r.get("quality") or {}) if isinstance(r, dict) else {}
         if "score" in q:
             scores.append(q["score"])
             tiers[q["tier"]] = tiers.get(q["tier"], 0) + 1
-        host = urlparse(r.get("url", "")).hostname or ""
-        domains.add(_registered_domain(host))
+        domains.add(_registered_domain(_host(_source_url(r))))
 
     mean = int(sum(scores) / len(scores)) if scores else 0
     n_domains = len([d for d in domains if d])
-    confidence = (
-        "high"
-        if mean >= 65 and n_domains >= 3
-        else "medium" if mean >= 50 and n_domains >= 2 else "low"
-    )
+    confidence = "low"
+    for level, (min_mean, min_domains) in (
+        ("high", _HIGH_CONFIDENCE),
+        ("medium", _MEDIUM_CONFIDENCE),
+    ):
+        if mean >= min_mean and n_domains >= min_domains:
+            confidence = level
+            break
     return {
         "result_count": len(results),
         "mean_score": mean,

@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
 ![MCP Server](https://img.shields.io/badge/MCP-Server-blue?style=for-the-badge)
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white&style=for-the-badge)
-![FastMCP](https://img.shields.io/badge/FastMCP-3.2+-green?style=for-the-badge)
+![Python](https://img.shields.io/badge/Python-3.11--3.14-3776AB?logo=python&logoColor=white&style=for-the-badge)
+![FastMCP](https://img.shields.io/badge/FastMCP-4.2+-green?style=for-the-badge)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-Connect-blue?logo=linkedin&style=for-the-badge)](https://www.linkedin.com/in/damion-rashford)
 
 ![GitHub Stars](https://img.shields.io/github/stars/damionrashford/RivalSearchMCP?style=social)
@@ -14,21 +14,21 @@
 
 **Deterministic research MCP server — web + social + academic + news + code + docs, all in one place. No API keys, no in-server LLM, structured outputs for agent chaining.**
 
-> 🆓 **100% Free & Open Source** — No API keys or subscriptions for core tools. The hosted server includes fair-use rate limiting.
+> 🆓 **100% Free & Open Source** — No API keys or subscriptions. Every source the server uses answers without credentials.
 
 ## What It Does
 
-RivalSearchMCP is a FastMCP 3.x server exposing **9 specialized tools** that search, fetch, score, and compare information across:
+RivalSearchMCP is a FastMCP 4 server exposing **9 specialized tools** that search, fetch, score, and compare information across:
 
-- **5 web search engines** (DuckDuckGo, Bing, Yahoo, Mojeek, Wikipedia) — concurrent, deduplicated, with TLS-fingerprint-safe fetches via Scrapling
-- **9 social platforms** (Reddit, Hacker News, Stack Overflow, Dev.to, Medium, Product Hunt, Bluesky, Lobste.rs, Lemmy) — no authentication
-- **5 news sources** (Google News, Bing News, The Guardian, GDELT, DuckDuckGo News) — with time-range filtering
-- **5 academic databases** (OpenAlex, CrossRef, arXiv, PubMed, Europe PMC) + **4 dataset hubs** (Kaggle, HuggingFace, Dataverse, Zenodo)
-- **GitHub repositories** with built-in rate limiting
-- **Documents** (PDF, Word, text, images) with OCR for images
+- **3 web search engines** (Bing, DuckDuckGo, Wikipedia) — concurrent, deduplicated
+- **6 social platforms** — Hacker News, Stack Overflow, Bluesky and Lobste.rs by default; Dev.to and Reddit on request. No authentication. Reddit does not serve unauthenticated clients, so its posts come from a public archive that is weeks to months behind
+- **3 news sources** (Google News, Bing News, DuckDuckGo News) — with time-range filtering
+- **5 academic databases** (OpenAlex, CrossRef, arXiv, PubMed, Europe PMC) + **3 dataset hubs** (Kaggle, Hugging Face, Zenodo)
+- **GitHub repositories** through GitHub's public search
+- **Documents** (PDF, Word, text, images) with OCR that runs inside the server, no model download
 - **Website traversal** with research, docs, and mapping modes
 
-**No LLM runs inside the server.** Every tool returns deterministic, auditable output — the caller's model does the synthesis. Tools that benefit from structured output (`content_operations score`, `find_conflicts`) return `ToolResult` with both a human-readable markdown rendering and a parseable `structuredContent` dict, so agents can chain tool outputs without regex-parsing prose.
+**No LLM runs inside the server.** Every tool returns deterministic, auditable output — the caller's model does the synthesis. A source that cannot be reached is named in the result, so a failed source is never mistaken for one with no results, and a tool that cannot do its job returns an error that says why.
 
 ## ✅ Why It's Useful
 
@@ -36,7 +36,7 @@ RivalSearchMCP is a FastMCP 3.x server exposing **9 specialized tools** that sea
 - **Auto-quality scoring** — every result carries a tier/freshness/corroboration/citation score (0-100) and every multi-result response carries an aggregate confidence signal
 - **Conflict detection** — `content_operations find_conflicts` surfaces numeric, date, and polarity disagreements across sources as a first-class signal instead of averaging them away
 - **Entity profiles** — `research_topic(mode="entity")` fans out to 8 sources in parallel and returns a unified report with confidence
-- **Production hygiene** — per-tool timeouts, rate limiting (100 req/min/session), response-size caps, error masking, middleware-level observability
+- **Built for a serverless host** — every tool finishes within two minutes and returns partial results rather than being cut off; each source has its own short deadline; only public web addresses are fetched; response sizes are capped
 
 ## 💡 Example Query
 
@@ -107,7 +107,7 @@ cd RivalSearchMCP
 fastmcp run server.py  # Auto-detects entrypoint, uses STDIO
 
 # Or run in HTTP mode for testing
-fastmcp run server.py --transport http --port 8000
+fastmcp run server.py --transport http --port 8000   # binds to 127.0.0.1
 ```
 
 **Method 3: Development with Inspector**
@@ -139,24 +139,24 @@ uv sync
 
 ## 🛠 Available Tools (9 Total)
 
-Every tool carries `ToolAnnotations` (`readOnlyHint`, `openWorldHint`, `destructiveHint`, `idempotentHint`) so MCP clients like Claude and ChatGPT can skip confirmation prompts where safe. Every tool has a `timeout=` ceiling so a hung source can't stall the client.
+Every tool carries `ToolAnnotations` (`readOnlyHint`, `openWorldHint`, `destructiveHint`, `idempotentHint`) so MCP clients can skip confirmation prompts where safe. Every tool has a two-minute ceiling, and each source it calls has a deadline of its own, so one slow source cannot hold up the rest.
 
 ### Search & Discovery (5 tools)
-- **`web_search`** — concurrent multi-engine search across DuckDuckGo, Bing, Yahoo, Mojeek, and Wikipedia. Scrapling-backed TLS fingerprinting bypasses Cloudflare/Akamai fronting. Per-engine failures don't block the others.
-- **`social_search`** — 9 platforms: Reddit, Hacker News, Stack Overflow, Dev.to, Medium, Product Hunt, Bluesky, Lobste.rs, Lemmy. No authentication.
-- **`news_aggregation`** — 5 sources: Google News, Bing News, The Guardian, GDELT, DuckDuckGo News. Accepts `time_range` (day/week/month/anytime).
-- **`github_search`** — repository search with built-in rate limiting (60/hr unauthenticated), optional README inclusion.
+- **`web_search`** — concurrent search across Bing, DuckDuckGo and Wikipedia, merged and de-duplicated. Set `extract_content` to get a short excerpt of each result page.
+- **`social_search`** — Hacker News, Stack Overflow, Bluesky and Lobste.rs by default; Dev.to and Reddit when asked for. No authentication. Reddit posts come from a public archive (past discussion, not current threads) and can add up to 30 seconds to a call.
+- **`news_aggregation`** — 3 sources: Google News, Bing News, DuckDuckGo News, interleaved so no source crowds out the others. Accepts `time_range` (day/week/month/anytime).
+- **`github_search`** — repository search through GitHub's public API, optional README inclusion. GitHub limits unauthenticated search; when the limit is hit, the error says when it resets.
 - **`map_website`** — traverse a site in `research`, `docs`, or `map` mode; returns per-page quality scores and an aggregate confidence signal.
 
 ### Content Analysis (3 tools)
-- **`content_operations`** — one tool, six operations: `retrieve`, `stream`, `analyze`, `extract`, `score`, `find_conflicts`.
+- **`content_operations`** — one tool, eight operations: `retrieve`, `stream`, `analyze`, `extract`, `score`, `find_conflicts`, `validate`, `bibliography`.
   - `score` rates URLs on tier / freshness / corroboration / citations (0-100) and returns both markdown + structured JSON.
-  - `find_conflicts` compares 2-10 sources for numeric / date / polarity disagreements with confidence weights.
+  - `find_conflicts` compares 2-10 sources for numeric / date / polarity disagreements, reports the ten strongest and how many it left out, and names any source it could not read.
 - **`research_topic`** — two modes: `topic` (search + fetch + relevance-ranked key findings) and `entity` (unified cross-source profile of a named entity, fanning out to web / news / GitHub / social / academic in parallel).
-- **`document_analysis`** — extract text from PDF, Word, plain text, and images. Images use EasyOCR (lazy-loaded; no setup). 50 MB cap.
+- **`document_analysis`** — extract text from PDF, Word, plain text, and images. Image OCR runs in-process on ONNX Runtime with bundled models. 50 MB cap.
 
 ### Research Workflow (1 tool)
-- **`scientific_research`** — academic paper and dataset search. 5 paper providers (OpenAlex, CrossRef, arXiv, PubMed, Europe PMC) and 4 dataset hubs (Kaggle, HuggingFace, Dataverse, Zenodo).
+- **`scientific_research`** — academic paper and dataset search. 5 paper providers (OpenAlex, CrossRef, arXiv, PubMed, Europe PMC) and 3 dataset hubs (Kaggle, Hugging Face, Zenodo).
 
 ## Plugins
 
@@ -257,7 +257,7 @@ plugins/rival-search-mcp-skills/
 ├── .codex-plugin/
 │   └── plugin.json       # Codex skill plugin manifest
 └── skills/
-    └── rival-search-mcp/ # Agent skill, resources, and CLI helper
+    └── rival-search-mcp/ # Agent skill, reference, and CLI helper (a copy of skills/rival-search-mcp)
 ```
 
 Marketplace catalogs at:
@@ -274,7 +274,7 @@ Plugin package:
 
 ## Agent Skills
 
-RivalSearchMCP ships with a **Claude Code Agent Skill** — a self-contained CLI that lets AI agents use all 9 tools without MCP configuration.
+RivalSearchMCP ships with an [Agent Skill](https://agentskills.io) that teaches an agent how to use the tools well: which tool to start with, how to read a source that failed, and what the server refuses. The server publishes the skill itself at `skill://rival-search-mcp/SKILL.md`, so a client that supports skills over MCP gets it with the connection. It can also be installed on its own, where it uses a bundled command-line client instead of an MCP connection.
 
 ### Use as a Claude Code Skill
 
@@ -287,14 +287,14 @@ cp -r skills/rival-search-mcp .claude/skills/
 cp -r skills/rival-search-mcp ~/.claude/skills/
 ```
 
-Claude will automatically discover the skill and use the CLI when you ask for web research, competitor analysis, or content discovery.
+Claude discovers the skill and uses it when you ask for web research, source checking or content discovery.
 
 ### Use the CLI directly
 
 The CLI is self-contained with inline dependencies — just run with `uv`:
 ```bash
 uv run skills/rival-search-mcp/scripts/cli.py call-tool web_search --query "your query"
-uv run skills/rival-search-mcp/scripts/cli.py call-tool social_search --query "AI agents" --platforms reddit
+uv run skills/rival-search-mcp/scripts/cli.py call-tool social_search --query "AI agents" --platforms '["hackernews","lobsters"]'
 uv run skills/rival-search-mcp/scripts/cli.py call-tool news_aggregation --query "tech news" --time-range week
 uv run skills/rival-search-mcp/scripts/cli.py list-tools
 ```
@@ -302,27 +302,29 @@ uv run skills/rival-search-mcp/scripts/cli.py list-tools
 ### Skill structure
 ```
 skills/rival-search-mcp/
-├── SKILL.md              # Agent instructions (auto-loaded by Claude Code)
-├── scripts/
-│   └── cli.py            # Standalone CLI with all 9 tools
-└── resources/
-    ├── search.md         # web_search, social_search, news_aggregation, github_search, map_website
-    ├── content.md        # content_operations, document_analysis
-    └── research.md       # research_topic, scientific_research
+├── SKILL.md              # When to use the skill, how to run a research pass, gotchas
+├── references/
+│   └── tools.md          # Every tool's parameters, defaults and limits (generated from the server)
+└── scripts/
+    └── cli.py            # Command-line client for all 9 tools (generated from the server)
 ```
+
+`references/tools.md` and `scripts/cli.py` are generated: after changing a tool, run `python scripts/build_skill.py`. A test fails if the skill and the server disagree.
 
 ## ⚡ Key Features
 
-- **Multi-Engine Search**: 5 search engines (DuckDuckGo, Bing, Yahoo, Mojeek, Wikipedia) with TLS-fingerprint-safe fetches via Scrapling
-- **9-Platform Social Research**: Reddit, Hacker News, Stack Overflow, Dev.to, Medium, Product Hunt, Bluesky, Lobste.rs, Lemmy
-- **5-Source News Aggregation**: Google News, Bing News, The Guardian, GDELT, DuckDuckGo News — with time-range filtering
-- **5 Academic Databases + 4 Dataset Hubs**: OpenAlex, CrossRef, arXiv, PubMed, Europe PMC + Kaggle, HuggingFace, Dataverse, Zenodo
+- **Multi-Engine Search**: Bing, DuckDuckGo and Wikipedia, merged and de-duplicated
+- **6-Platform Social Research**: Hacker News, Stack Overflow, Bluesky, Lobste.rs, plus Dev.to and archived Reddit on request
+- **3-Source News Aggregation**: Google News, Bing News, DuckDuckGo News — with time-range filtering
+- **5 Academic Databases + 3 Dataset Hubs**: OpenAlex, CrossRef, arXiv, PubMed, Europe PMC + Kaggle, Hugging Face, Zenodo
 - **Deterministic Output**: no LLM runs inside the server; callers' models do the synthesis
-- **Structured `ToolResult`**: `content_operations score` and `find_conflicts` return both markdown (for humans) and parseable JSON (for agent chaining)
+- **Structured Results**: tools return both markdown (for people) and structured content (for agent chaining)
 - **Auto-Quality Scoring**: every multi-result tool attaches per-item quality (0-100) and an aggregate confidence signal
 - **Conflict Detection**: finds numeric/date/polarity disagreements across sources with confidence weights
-- **Document Analysis**: PDF / Word / text / images (images via EasyOCR, auto-downloaded)
-- **Production Hygiene**: per-tool timeouts, sliding-window rate limiting, response-size caps, error masking, FastMCP 3.x middleware stack
+- **Document Analysis**: PDF / Word / text / images (image OCR in-process, models bundled)
+- **Honest Failures**: a source that could not be read is named; a tool that cannot do its job returns an error with the reason
+- **Safe Fetching**: only public `http`/`https` addresses are fetched; private, loopback and link-local addresses are refused, on every redirect
+- **Bounded Work**: two-minute tool ceiling, per-source deadlines, response-size caps, FastMCP 4 middleware stack
 - **Zero Authentication**: every tool works without API keys or setup.
 
 ## 💬 FAQ
@@ -330,7 +332,7 @@ skills/rival-search-mcp/
 <details>
 <summary><strong>Is RivalSearchMCP really free?</strong></summary>
 
-Yes. RivalSearchMCP is free and open source under the MIT License. The core tools do not require paid APIs or subscriptions. The hosted server applies fair-use rate limiting; you can self-host if you need different limits.
+Yes. RivalSearchMCP is free and open source under the MIT License. The tools do not require paid APIs or subscriptions.
 </details>
 
 <details>
@@ -348,7 +350,7 @@ RivalSearchMCP works with any MCP-compatible client including Claude Desktop, Cu
 <details>
 <summary><strong>Can I self-host this?</strong></summary>
 
-Yes. Clone the repo, run `uv sync --extra dev`, then `fastmcp run` (stdio) or `fastmcp run --transport http --host 0.0.0.0 --port 8000` (HTTP). Full instructions are in the Getting Started section above.
+Yes. Clone the repo, run `uv sync --extra dev`, then `fastmcp run` (stdio) or `fastmcp run --transport http --port 8000` (HTTP on 127.0.0.1). To accept connections from other machines, set `--host` yourself and put authentication in front of it: the server has none of its own. Full instructions are in the Getting Started section above.
 </details>
 
 <details>

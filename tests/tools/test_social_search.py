@@ -15,11 +15,11 @@ from tests.mcp_client import create_client
 
 @pytest.mark.skipif(
     os.getenv("CI") == "true",
-    reason="Pullpush.io is accessible from all IPs, but CI runners occasionally "
-    "hit rate limits on external APIs. Covered by local test runs.",
+    reason="CI runners occasionally hit rate limits on external APIs. "
+    "Covered by local test runs.",
 )
 async def test_reddit_search():
-    """Test Reddit search via Pullpush.io."""
+    """Test Reddit search (public archive)."""
     async with create_client() as client:
         result = await client.call_tool(
             "social_search",
@@ -119,7 +119,7 @@ async def test_all_platforms():
 
 
 async def test_time_filter():
-    """Reddit time filter is passed through to Pullpush."""
+    """Reddit time filter is passed through to the archive."""
     async with create_client() as client:
         result = await client.call_tool(
             "social_search",

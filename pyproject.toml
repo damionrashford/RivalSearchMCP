@@ -1,33 +1,27 @@
 [project]
 name = "rivalsearchmcp"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Advanced web research and content discovery MCP server"
 readme = "README.md"
-requires-python = ">=3.10"
+# onnxruntime has no wheel for 3.15.
+requires-python = ">=3.11,<3.15"
 dependencies = [
     "httpx>=0.25.0",
-    "lxml>=4.9.0",
+    "lxml>=5.0",
     "pillow>=10.0.0",
-    "websockets>=11.0.0",
-    "requests>=2.31.0",
-    "aiohttp>=3.9.0",
     "typing-extensions>=4.8.0",
     "pydantic>=2.5.0",
-    "pytrends==4.9.2",
-    "pandas>=2.2.0",
-    "urllib3<2.0.0",
-    "python-dotenv>=1.0.0",
-    "fastmcp>=3.2.0,<4",
-    "markdown>=3.5.0",
+    "fastmcp>=4.2,<5",
     "feedparser>=6.0.12",
     "pypdf>=6.6.0",
     "python-docx>=1.2.0",
-    "easyocr>=1.7.2",
+    "rapidocr>=3.10",
+    "onnxruntime>=1.20",
     # Scrapling provides a browser-TLS-impersonating HTTP client (Fetcher /
-    # AsyncFetcher) plus adaptive CSS selectors. Used by the search engines
-    # to slip past Cloudflare/Akamai TLS fingerprinting on Bing, DuckDuckGo,
-    # and Yahoo -- and by the Bing News RSS source -- without shelling out
-    # to `curl` or running a headless browser. The `fetchers` extra pulls in
+    # AsyncFetcher) plus adaptive CSS selectors. Used by the DuckDuckGo
+    # engine and the Bing News and DuckDuckGo News sources to get past TLS
+    # fingerprinting without shelling out to `curl` or running a headless
+    # browser, and by the HTML extractors. The `fetchers` extra pulls in
     # just the HTTP stack (playwright types are imported but not executed).
     "scrapling[fetchers]>=0.3.0",
     # markdownify converts fetched HTML to clean markdown. Used by the
@@ -36,7 +30,8 @@ dependencies = [
     # converter which silently returned empty output on some modern sites
     # (Wikipedia article pages, for example).
     "markdownify>=0.11",
-    "psutil>=5.9.0",
+    "curl_cffi>=0.15",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
@@ -57,20 +52,28 @@ dev = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.version]
+path = "rival_search_mcp/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["rival_search_mcp"]
 
+# The generated skill client (scripts/build_skill.py) is excluded from all three
+# formatters: a test fails when it differs from the generator's output.
 [tool.black]
 line-length = 100
-target-version = ["py310"]
+target-version = ["py311"]
+force-exclude = 'skills/rival-search-mcp/scripts/cli\.py$'
 
 [tool.isort]
 profile = "black"
 line_length = 100
+extend_skip_glob = ["**/skills/rival-search-mcp/scripts/cli.py"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
+extend-exclude = ["**/skills/rival-search-mcp/scripts/cli.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

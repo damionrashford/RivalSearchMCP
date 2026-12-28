@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # Python dependencies locked in uv.lock.
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  # Workflow actions are pinned to commit ids; this keeps the pins current.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

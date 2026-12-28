@@ -1,11 +1,11 @@
 """
-Reddit search via Pullpush.io.
+Reddit posts from PullPush, a public archive of Reddit
+(https://api.pullpush.io/docs).
 
-Reddit's endpoints are Cloudflare-fronted and block datacenter IPs.
-Pullpush.io is a community-maintained Reddit archive with a public
-REST API that requires no authentication and has no IP restrictions.
-
-API reference: https://api.pullpush.io/docs
+Reddit does not serve unauthenticated clients: its addresses redirect to the
+login page, often with HTTP 200, or answer 403. Nothing here contacts
+reddit.com. The archive is weeks to months behind, and scores and comment
+counts are as it recorded them.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from rival_search_mcp.core.social.errors import SourceFailed, reports_archive_failure
 from rival_search_mcp.logging.logger import logger
 
 _TIME_FILTER_SECONDS: dict[str, int] = {
@@ -24,14 +25,17 @@ _TIME_FILTER_SECONDS: dict[str, int] = {
     "year": 31_536_000,
 }
 
+_MAX_PAGE = 100
+_MAX_BODY_CHARS = 500
 _POST_BASE = "https://www.reddit.com"
-_API_URL = "https://api.pullpush.io/reddit/search/submission"
+_API_URL = "https://api.pullpush.io/reddit/search/submission/"
 _HEADERS = {"User-Agent": "RivalSearchMCP/1.0 (+https://github.com/damionrashford/RivalSearchMCP)"}
 
 
 class RedditSearch:
-    """Search Reddit submissions via Pullpush.io."""
+    """Search archived Reddit posts."""
 
+    @reports_archive_failure
     async def search(
         self,
         query: str,
@@ -39,58 +43,46 @@ class RedditSearch:
         time_filter: str = "all",
         limit: int = 10,
     ) -> list[dict[str, Any]]:
+        """Archived posts matching `query`, highest score first, in one
+        subreddit or all of them, optionally posted within `time_filter`.
+        Raises SourceFailed."""
         params: dict[str, Any] = {
             "q": query,
-            "size": min(limit, 100),
+            "size": min(limit, _MAX_PAGE),
+            "sort": "desc",
+            "sort_type": "score",
         }
-        if subreddit and subreddit != "all":
+        if subreddit != "all":
             params["subreddit"] = subreddit
         if time_filter in _TIME_FILTER_SECONDS:
             params["after"] = int(time.time()) - _TIME_FILTER_SECONDS[time_filter]
 
-        try:
-            async with httpx.AsyncClient(
-                headers=_HEADERS, timeout=30.0, follow_redirects=True
-            ) as client:
-                response = await client.get(_API_URL, params=params)
+        async with httpx.AsyncClient(
+            headers=_HEADERS, timeout=30.0, follow_redirects=True
+        ) as client:
+            response = await client.get(_API_URL, params=params)
 
-            if response.status_code != 200:
-                logger.warning(
-                    "Pullpush returned %s for %r (body: %s)",
-                    response.status_code,
-                    query,
-                    response.text[:200],
-                )
-                return []
+        if response.status_code != 200:
+            raise SourceFailed(f"HTTP {response.status_code}")
+        data = response.json()
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise SourceFailed("unreadable response")
 
-            data = response.json()
-
-        except httpx.HTTPError as e:
-            logger.error("Reddit (Pullpush) request failed for %r: %s", query, e)
-            return []
-        except ValueError as e:
-            logger.warning("Reddit (Pullpush) returned non-JSON for %r: %s", query, e)
-            return []
-
-        posts = data.get("data", [])
-        logger.info("Found %d Reddit posts for %r via Pullpush", len(posts), query)
-        return self._parse_posts(posts)
-
-    def _parse_posts(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        results = []
-        for post in items:
-            permalink = post.get("permalink", "")
-            results.append(
-                {
-                    "title": post.get("title", ""),
-                    "subreddit": post.get("subreddit", ""),
-                    "author": post.get("author", ""),
-                    "score": post.get("score", 0),
-                    "url": (f"{_POST_BASE}{permalink}" if permalink else post.get("url", "")),
-                    "num_comments": post.get("num_comments", 0),
-                    "created_utc": post.get("created_utc", 0),
-                    "selftext": post.get("selftext", "")[:500],
-                    "source": "reddit",
-                }
-            )
-        return results
+        posts = [
+            {
+                "title": item.get("title", ""),
+                "url": f"{_POST_BASE}{item['permalink']}",
+                "subreddit": item.get("subreddit", ""),
+                "author": item.get("author", ""),
+                "score": item.get("score", 0),
+                "num_comments": item.get("num_comments", 0),
+                "created_utc": item.get("created_utc", 0),
+                "selftext": (item.get("selftext") or "")[:_MAX_BODY_CHARS],
+                "source": "reddit",
+            }
+            for item in items
+            if item.get("permalink")
+        ]
+        logger.info("Found %d archived Reddit posts for %r", len(posts), query)
+        return posts

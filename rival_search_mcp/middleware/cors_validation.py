@@ -14,7 +14,7 @@ allowlist of trusted origins.
 import logging
 import os
 import re
-from typing import Callable, FrozenSet
+from collections.abc import Callable
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -23,7 +23,7 @@ from starlette.responses import JSONResponse, Response
 logger = logging.getLogger("cors_validation")
 
 # Default allowed origins - configurable via ALLOWED_ORIGINS env var (comma-separated)
-_DEFAULT_ALLOWED_ORIGINS: FrozenSet[str] = frozenset(
+_DEFAULT_ALLOWED_ORIGINS: frozenset[str] = frozenset(
     {
         "https://rivalsearchmcp.fastmcp.app",
         "https://RivalSearchMCP.fastmcp.app",
@@ -51,7 +51,7 @@ _ALLOWED_HEADERS = (
 _ALLOWED_METHODS = "GET, POST, DELETE, OPTIONS"
 
 
-def _get_allowed_origins() -> FrozenSet[str]:
+def _get_allowed_origins() -> frozenset[str]:
     """Load allowed origins from environment or use defaults."""
     env_origins = os.getenv("ALLOWED_ORIGINS", "")
     if env_origins.strip():
@@ -60,7 +60,7 @@ def _get_allowed_origins() -> FrozenSet[str]:
     return _DEFAULT_ALLOWED_ORIGINS
 
 
-def _is_origin_allowed(origin: str, allowed: FrozenSet[str]) -> bool:
+def _is_origin_allowed(origin: str, allowed: frozenset[str]) -> bool:
     """Check exact-match allowlist, then local-development pattern."""
     if origin in allowed:
         return True
@@ -79,7 +79,7 @@ class CORSOriginValidationMiddleware(BaseHTTPMiddleware):
     Origin header back.
     """
 
-    def __init__(self, app, allowed_origins: FrozenSet[str] | None = None):
+    def __init__(self, app, allowed_origins: frozenset[str] | None = None):
         super().__init__(app)
         self.allowed_origins = allowed_origins or _get_allowed_origins()
 

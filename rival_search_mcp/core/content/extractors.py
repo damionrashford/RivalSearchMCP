@@ -3,26 +3,13 @@
 Unified content extractors for RivalSearchMCP.
 """
 
-from abc import ABC, abstractmethod
-from typing import Any
-
+from lxml import etree
 from scrapling.parser import Selector
 
 from rival_search_mcp.logging.logger import logger
 
 
-class BaseContentExtractor(ABC):
-    """Base class for content extractors."""
-
-    def __init__(self):
-        pass
-
-    @abstractmethod
-    def extract(self, content: str) -> Any:
-        pass
-
-
-class UnifiedContentExtractor(BaseContentExtractor):
+class UnifiedContentExtractor:
     """Extracts readable text from HTML using Scrapling's Selector."""
 
     def extract(self, content: str) -> str:
@@ -44,7 +31,8 @@ class UnifiedContentExtractor(BaseContentExtractor):
                 ".article-body",
                 "body",
             ):
-                el = sel.css_first(css)
+                matches = sel.css(css)
+                el = matches[0] if matches else None
                 if el:
                     text = el.get_all_text(
                         separator=" ",
@@ -55,6 +43,7 @@ class UnifiedContentExtractor(BaseContentExtractor):
                         return text
             logger.warning("UnifiedContentExtractor: no content area found")
             return ""
-        except Exception as e:
+        except (ValueError, RecursionError, etree.LxmlError) as e:
+            # Markup the parser cannot read, such as an XML declaration or very deep nesting.
             logger.error("Content extraction failed: %s", e)
             return ""

@@ -12,13 +12,18 @@ contact you if there is a problem"). We set both.
 """
 
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import httpx
 
 from rival_search_mcp.logging.logger import logger
 
+from ...sources import SourceError
+
 _EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+# How many ids are asked for, and how many of them have their records fetched.
+_MAX_IDS = 100
+_MAX_RECORDS = 20
 
 
 class PubMedProvider:
@@ -36,131 +41,80 @@ class PubMedProvider:
             "email": "research@rivalsearchmcp.com",
         }
 
-    async def search(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
+    async def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Articles matching `query`, at most 20 of them. Raises SourceError."""
         async with httpx.AsyncClient(
             headers=self.headers, timeout=30.0, follow_redirects=True
         ) as client:
-            try:
-                search_r = await client.get(
-                    f"{_EUTILS}/esearch.fcgi",
-                    params={
-                        **self.base_params,
-                        "db": "pubmed",
-                        "term": query,
-                        "retmax": min(limit, 100),
-                        "retmode": "json",
-                        "sort": "relevance",
-                    },
-                )
-                if search_r.status_code != 200:
-                    logger.warning(
-                        "pubmed esearch returned %s for %r",
-                        search_r.status_code,
-                        query,
-                    )
-                    return []
-                ids = search_r.json().get("esearchresult", {}).get("idlist", [])
-                if not ids:
-                    logger.info("pubmed: 0 for %r", query)
-                    return []
-
-                fetch_r = await client.get(
-                    f"{_EUTILS}/efetch.fcgi",
-                    params={
-                        **self.base_params,
-                        "db": "pubmed",
-                        "id": ",".join(ids[: min(limit, 20)]),
-                        "retmode": "xml",
-                    },
-                )
-                if fetch_r.status_code != 200:
-                    logger.warning(
-                        "pubmed efetch returned %s (body: %s)",
-                        fetch_r.status_code,
-                        fetch_r.text[:200],
-                    )
-                    return []
-                papers = self._parse(fetch_r.text)
-                logger.info("pubmed: %d for %r", len(papers), query)
-                return papers
-
-            except httpx.HTTPError as e:
-                logger.warning("pubmed network error: %s", e)
-                return []
-            except Exception:
-                logger.exception("pubmed unexpected error")
+            search_r = await client.get(
+                f"{_EUTILS}/esearch.fcgi",
+                params={
+                    **self.base_params,
+                    "db": "pubmed",
+                    "term": query,
+                    "retmax": min(limit, _MAX_IDS),
+                    "retmode": "json",
+                    "sort": "relevance",
+                },
+            )
+            if search_r.status_code != 200:
+                raise SourceError(f"HTTP {search_r.status_code}")
+            ids = search_r.json()["esearchresult"]["idlist"]
+            if not ids:
+                logger.info("pubmed: 0 for %r", query)
                 return []
 
-    def _parse(self, xml_content: str) -> List[Dict[str, Any]]:
-        try:
-            root = ET.fromstring(xml_content)
-        except ET.ParseError as e:
-            logger.warning("pubmed XML parse failed: %s", e)
-            return []
+            fetch_r = await client.get(
+                f"{_EUTILS}/efetch.fcgi",
+                params={
+                    **self.base_params,
+                    "db": "pubmed",
+                    "id": ",".join(ids[: min(limit, _MAX_RECORDS)]),
+                    "retmode": "xml",
+                },
+            )
+            if fetch_r.status_code != 200:
+                raise SourceError(f"HTTP {fetch_r.status_code}")
+            papers = self._parse(fetch_r.text)
+            logger.info("pubmed: %d for %r", len(papers), query)
+            return papers
 
-        papers: List[Dict[str, Any]] = []
+    def _parse(self, xml_content: str) -> list[dict[str, Any]]:
+        root = ET.fromstring(xml_content)
+
+        papers: list[dict[str, Any]] = []
         for article in root.findall(".//PubmedArticle"):
-            try:
-                title_el = article.find(".//ArticleTitle")
-                title = (title_el.text or "").strip() if title_el is not None else ""
-                if not title:
-                    continue
+            title_el = article.find(".//ArticleTitle")
+            title = (title_el.text or "").strip() if title_el is not None else ""
+            if not title:
+                continue
 
-                abstract_parts = [
-                    (el.text or "").strip() for el in article.findall(".//AbstractText") if el.text
-                ]
-                abstract = " ".join(abstract_parts)
+            abstract_parts = [
+                (el.text or "").strip() for el in article.findall(".//AbstractText") if el.text
+            ]
 
-                authors: List[Dict[str, str]] = []
-                for a in article.findall(".//Author"):
-                    last = a.findtext("LastName") or ""
-                    fore = a.findtext("ForeName") or ""
-                    name = f"{fore} {last}".strip()
-                    if name:
-                        authors.append({"name": name})
+            authors: list[dict[str, str]] = []
+            for a in article.findall(".//Author"):
+                last = a.findtext("LastName") or ""
+                fore = a.findtext("ForeName") or ""
+                name = f"{fore} {last}".strip()
+                if name:
+                    authors.append({"name": name})
 
-                pmid = (article.findtext(".//PMID") or "").strip()
-                year_text = article.findtext(".//PubDate/Year")
-                year = int(year_text) if year_text and year_text.isdigit() else None
-                venue = article.findtext(".//Journal/Title") or ""
+            pmid = (article.findtext(".//PMID") or "").strip()
+            year_text = article.findtext(".//PubDate/Year")
+            venue = article.findtext(".//Journal/Title") or ""
 
-                papers.append(
-                    {
-                        "title": title,
-                        "authors": authors,
-                        "abstract": abstract,
-                        "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else "",
-                        "year": year,
-                        "venue": venue.strip(),
-                        "paperId": pmid,
-                        "source": "pubmed",
-                    }
-                )
-            except Exception as e:
-                logger.debug("pubmed article parse failed: %s", e)
+            papers.append(
+                {
+                    "title": title,
+                    "authors": authors,
+                    "abstract": " ".join(abstract_parts),
+                    "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else "",
+                    "year": int(year_text) if year_text and year_text.isdecimal() else None,
+                    "venue": venue.strip(),
+                    "paperId": pmid,
+                    "source": "pubmed",
+                }
+            )
         return papers
-
-    async def get_paper_details(self, pmid: str) -> Optional[Dict[str, Any]]:
-        async with httpx.AsyncClient(
-            headers=self.headers, timeout=30.0, follow_redirects=True
-        ) as client:
-            try:
-                r = await client.get(
-                    f"{_EUTILS}/efetch.fcgi",
-                    params={
-                        **self.base_params,
-                        "db": "pubmed",
-                        "id": pmid,
-                        "retmode": "xml",
-                    },
-                )
-                if r.status_code != 200:
-                    return None
-                papers = self._parse(r.text)
-                return papers[0] if papers else None
-            except Exception:
-                logger.exception("pubmed get_paper_details failed")
-                return None
-
-    def close(self):
-        """Nothing to close; AsyncClient is used per-call."""

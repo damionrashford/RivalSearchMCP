@@ -1,6 +1,5 @@
-#!/usr/bin/env python3
-"""
-Routes package for RivalSearchMCP.
-"""
+"""Routes package for RivalSearchMCP."""
 
-from .routes import *  # noqa: F403
+from .routes import register_custom_routes
+
+__all__ = ["register_custom_routes"]

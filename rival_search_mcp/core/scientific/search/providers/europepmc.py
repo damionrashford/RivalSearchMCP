@@ -12,13 +12,16 @@ Ideal as a complement to PubMed: PubMed is NCBI-only; Europe PMC
 federates many additional biomed sources.
 """
 
-from typing import Any, Dict, List
+from typing import Any
 
 import httpx
 
 from rival_search_mcp.logging.logger import logger
 
+from ...sources import SourceError
+
 _API_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+_MAX_PAGE = 100
 
 
 class EuropePMCProvider:
@@ -32,37 +35,26 @@ class EuropePMCProvider:
             "Accept": "application/json",
         }
 
-    async def search(self, query: str, limit: int = 20, **kwargs: Any) -> List[Dict[str, Any]]:
+    async def search(self, query: str, limit: int = 20, **kwargs: Any) -> list[dict[str, Any]]:
+        """Articles matching `query`. Raises SourceError."""
         params = {
             "query": query,
             "resultType": "core",
             "format": "json",
-            "pageSize": min(limit, 100),
+            "pageSize": min(limit, _MAX_PAGE),
         }
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                r = await client.get(f"{_API_BASE}/search", params=params)
-                if r.status_code != 200:
-                    logger.warning(
-                        "europepmc returned %s (body: %s)",
-                        r.status_code,
-                        r.text[:200],
-                    )
-                    return []
-                result_list = r.json().get("resultList", {}).get("result", [])
-                papers = [self._format(w) for w in result_list[:limit]]
-                logger.info("europepmc: %d for %r", len(papers), query)
-                return papers
-        except httpx.HTTPError as e:
-            logger.warning("europepmc network error: %s", e)
-            return []
-        except Exception:
-            logger.exception("europepmc unexpected error")
-            return []
+        async with httpx.AsyncClient(
+            headers=self.headers, timeout=30.0, follow_redirects=True
+        ) as client:
+            r = await client.get(f"{_API_BASE}/search", params=params)
+            if r.status_code != 200:
+                raise SourceError(f"HTTP {r.status_code}")
+            result_list = r.json()["resultList"]["result"]
+            papers = [self._format(w) for w in result_list[:limit]]
+            logger.info("europepmc: %d for %r", len(papers), query)
+            return papers
 
-    def _format(self, work: Dict[str, Any]) -> Dict[str, Any]:
+    def _format(self, work: dict[str, Any]) -> dict[str, Any]:
         # Europe PMC `authorString` is comma-separated; split so the shape
         # matches the other providers.
         author_string = work.get("authorString") or ""
@@ -104,6 +96,3 @@ class EuropePMCProvider:
             "paperId": pmid or f"{europmc_source}:{europmc_id}",
             "source": "europepmc",
         }
-
-    def close(self):
-        """Nothing to close; AsyncClient is used per-call."""

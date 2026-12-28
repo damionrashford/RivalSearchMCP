@@ -1,8 +1,4 @@
 """
 Tools module for RivalSearchMCP.
-Provides various tools for search, analysis, and content processing.
+One module per tool family; server.py imports each family's register function.
 """
-
-from .multi_search import web_search
-
-__all__ = ["web_search"]

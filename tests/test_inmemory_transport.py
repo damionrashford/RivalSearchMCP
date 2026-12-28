@@ -88,5 +88,5 @@ async def test_tool_schemas_exclude_injected_ctx(app):
         tools = await client.list_tools()
 
     for tool in tools:
-        props = (tool.inputSchema or {}).get("properties", {}) or {}
+        props = (tool.input_schema or {}).get("properties", {}) or {}
         assert "ctx" not in props, f"{tool.name} leaks ctx into its schema"

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Test suite for scientific_research tool.
 Validates both operations and all parameters, plus type error fix.
@@ -155,8 +154,8 @@ async def test_dataset_discovery_max_results():
         print("✅ Dataset discovery max_results test passed")
 
 
-async def test_dataset_discovery_with_categories():
-    """Test dataset_discovery with categories parameter."""
+async def test_dataset_discovery_one_source():
+    """Test dataset_discovery limited to one source."""
     async with create_client() as client:
         result = await client.call_tool(
             "scientific_research",
@@ -164,14 +163,14 @@ async def test_dataset_discovery_with_categories():
                 "operation": "dataset_discovery",
                 "query": "time series",
                 "max_results": 3,
-                "categories": ["computer_science"],
+                "sources": ["huggingface"],
             },
         )
 
         output = result.content[0].text
-        assert len(output) > 50, "Dataset discovery with categories too minimal"
+        assert "huggingface" in output, "Dataset discovery ignored the source"
 
-        print("✅ Dataset discovery with categories test passed")
+        print("✅ Dataset discovery single source test passed")
 
 
 if __name__ == "__main__":
@@ -183,5 +182,5 @@ if __name__ == "__main__":
     asyncio.run(test_academic_search_multiple_sources())
     asyncio.run(test_dataset_discovery_default())
     asyncio.run(test_dataset_discovery_max_results())
-    asyncio.run(test_dataset_discovery_with_categories())
+    asyncio.run(test_dataset_discovery_one_source())
     print("\n✅ All scientific_research tests passed!")

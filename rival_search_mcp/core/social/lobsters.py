@@ -11,20 +11,27 @@ When `query` is empty we fall back to `/hottest.json` as a pure JSON
 discovery feed.
 """
 
-from typing import Any, Dict, List
+from typing import Any
 from urllib.parse import quote_plus
 
 import httpx
 from scrapling.parser import Selector
 
+from rival_search_mcp.core.social.errors import SourceFailed, reports_failure
 from rival_search_mcp.logging.logger import logger
 
 
-def _parse_story(li) -> Dict[str, Any]:
-    link = li.css_first(".link a.u-url")
+def _first(node, selector: str):
+    """The first element matching `selector`, or None."""
+    matches = node.css(selector)
+    return matches[0] if matches else None
+
+
+def _parse_story(li) -> dict[str, Any]:
+    link = _first(li, ".link a.u-url")
     title = link.get_all_text(strip=True) if link else ""
     url = link.attrib.get("href", "") if link else ""
-    upvoter = li.css_first(".voters a.upvoter")
+    upvoter = _first(li, ".voters a.upvoter")
     score = 0
     if upvoter:
         try:
@@ -32,9 +39,9 @@ def _parse_story(li) -> Dict[str, Any]:
         except ValueError:
             score = 0
     tags = [t.get_all_text(strip=True) for t in li.css(".tags a.tag")]
-    byline = li.css_first(".byline")
+    byline = _first(li, ".byline")
     byline_text = byline.get_all_text(" ", strip=True) if byline else ""
-    comments_link = li.css_first(".comments_label a")
+    comments_link = _first(li, ".comments_label a")
     comments_url = ""
     comments_count = 0
     if comments_link:
@@ -68,9 +75,10 @@ class LobstersSearch:
             ),
         }
 
+    @reports_failure
     async def search(
         self, query: str, limit: int = 10, what: str = "stories"
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         Search Lobste.rs stories.
 
@@ -79,65 +87,49 @@ class LobstersSearch:
             limit: Max results
             what: "stories" or "comments" (stories only by default)
         """
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                if query:
-                    url = (
-                        f"{self.base_url}/search?q={quote_plus(query)}"
-                        f"&what={quote_plus(what)}&order=relevance"
-                    )
-                    r = await client.get(url)
-                    if r.status_code != 200:
-                        logger.warning(
-                            "Lobste.rs /search returned %s for %r (body: %s)",
-                            r.status_code,
-                            query,
-                            r.text[:200],
-                        )
-                        return []
-                    sel = Selector(content=r.text)
-                    stories = sel.css("ol.stories li.story")[:limit]
-                    results = [_parse_story(s) for s in stories]
-                    logger.info("Found %d Lobste.rs stories for %r", len(results), query)
-                    return results
-
-                # Empty query → hottest feed (JSON)
-                r = await client.get(f"{self.base_url}/hottest.json")
+        async with httpx.AsyncClient(
+            headers=self.headers, timeout=30.0, follow_redirects=True
+        ) as client:
+            if query:
+                url = (
+                    f"{self.base_url}/search?q={quote_plus(query)}"
+                    f"&what={quote_plus(what)}&order=relevance"
+                )
+                r = await client.get(url)
                 if r.status_code != 200:
-                    logger.warning(
-                        "Lobste.rs /hottest.json returned %s (body: %s)",
-                        r.status_code,
-                        r.text[:200],
-                    )
-                    return []
-                data = r.json()
-                results = []
-                for story in data[:limit]:
-                    submitter = story.get("submitter_user") or {}
-                    if isinstance(submitter, dict):
-                        author = submitter.get("username", "")
-                    else:
-                        author = str(submitter)
-                    results.append(
-                        {
-                            "title": story.get("title", ""),
-                            "url": story.get("url") or story.get("short_id_url", ""),
-                            "score": story.get("score", 0),
-                            "tags": story.get("tags", []),
-                            "byline": author,
-                            "comments_url": story.get("comments_url", ""),
-                            "comments_count": story.get("comment_count", 0),
-                            "source": "lobsters",
-                        }
-                    )
-                logger.info("Found %d Lobste.rs hot stories", len(results))
+                    raise SourceFailed(f"HTTP {r.status_code}")
+                sel = Selector(content=r.text)
+                # The story list is on the page even when a search finds nothing.
+                if not sel.css("ol.stories"):
+                    raise SourceFailed("unreadable response")
+                stories = sel.css("ol.stories li.story")[:limit]
+                results = [_parse_story(s) for s in stories]
+                logger.info("Found %d Lobste.rs stories for %r", len(results), query)
                 return results
 
-        except httpx.HTTPError as e:
-            logger.warning("Lobste.rs search failed (network): %s", e)
-            return []
-        except Exception:
-            logger.exception("Lobste.rs search failed (unexpected)")
-            return []
+            # Empty query → hottest feed (JSON)
+            r = await client.get(f"{self.base_url}/hottest.json")
+            if r.status_code != 200:
+                raise SourceFailed(f"HTTP {r.status_code}")
+            data = r.json()
+            results = []
+            for story in data[:limit]:
+                submitter = story.get("submitter_user") or {}
+                if isinstance(submitter, dict):
+                    author = submitter.get("username", "")
+                else:
+                    author = str(submitter)
+                results.append(
+                    {
+                        "title": story.get("title", ""),
+                        "url": story.get("url") or story.get("short_id_url", ""),
+                        "score": story.get("score", 0),
+                        "tags": story.get("tags", []),
+                        "byline": author,
+                        "comments_url": story.get("comments_url", ""),
+                        "comments_count": story.get("comment_count", 0),
+                        "source": "lobsters",
+                    }
+                )
+            logger.info("Found %d Lobste.rs hot stories", len(results))
+            return results

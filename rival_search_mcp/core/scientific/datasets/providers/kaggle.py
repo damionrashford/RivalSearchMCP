@@ -3,16 +3,17 @@ Kaggle dataset search provider.
 
 Uses Kaggle's public `/api/v1/datasets/list` endpoint. Most Kaggle
 API endpoints require a signed kaggle.json key, but the list
-endpoint accepts anonymous queries (returns 400 + "You must accept
-the rules of this competition" shape for gated datasets, which we
-log at debug and skip).
+endpoint accepts anonymous queries. Its pages hold 20 datasets and it
+answers HTTP 400 to a `size` parameter, so at most 20 come back.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import httpx
 
 from rival_search_mcp.logging.logger import logger
+
+from ...sources import SourceError
 
 _API_BASE = "https://www.kaggle.com/api/v1"
 
@@ -28,48 +29,23 @@ class KaggleDatasetProvider:
             "Accept": "application/json",
         }
 
-    async def search(
-        self, query: str, limit: int = 20, sort_by: str = "relevance"
-    ) -> List[Dict[str, Any]]:
-        params: Dict[str, Any] = {"search": query, "size": min(limit, 100)}
-        sort_map = {
-            "hotness": "hotness",
-            "votes": "voteCount",
-            "updated": "lastUpdated",
-        }
-        if sort_by in sort_map:
-            params["sortBy"] = sort_map[sort_by]
+    async def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Datasets matching `query`, from the first page of results. Raises
+        SourceError."""
+        params: dict[str, Any] = {"search": query, "page": 1}
 
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                r = await client.get(f"{_API_BASE}/datasets/list", params=params)
-                if r.status_code == 400:
-                    logger.debug(
-                        "kaggle list endpoint 400 -- anonymous queries sometimes "
-                        "refused; other sources will fill in"
-                    )
-                    return []
-                if r.status_code != 200:
-                    logger.warning(
-                        "kaggle returned %s (body: %s)",
-                        r.status_code,
-                        r.text[:200],
-                    )
-                    return []
-                datasets = r.json() or []
-                out = [self._format(d) for d in datasets[:limit]]
-                logger.info("kaggle: %d for %r", len(out), query)
-                return out
-        except httpx.HTTPError as e:
-            logger.warning("kaggle network error: %s", e)
-            return []
-        except Exception:
-            logger.exception("kaggle unexpected error")
-            return []
+        async with httpx.AsyncClient(
+            headers=self.headers, timeout=30.0, follow_redirects=True
+        ) as client:
+            r = await client.get(f"{_API_BASE}/datasets/list", params=params)
+            if r.status_code != 200:
+                raise SourceError(f"HTTP {r.status_code}")
+            datasets = r.json()
+            out = [self._format(d) for d in datasets[:limit]]
+            logger.info("kaggle: %d for %r", len(out), query)
+            return out
 
-    def _format(self, ds: Dict[str, Any]) -> Dict[str, Any]:
+    def _format(self, ds: dict[str, Any]) -> dict[str, Any]:
         return {
             "id": ds.get("id"),
             "title": ds.get("title") or ds.get("titleNullable") or "",
@@ -84,22 +60,3 @@ class KaggleDatasetProvider:
             "tags": [tag.get("name", "") for tag in ds.get("tags", []) if tag.get("name")],
             "source": "kaggle",
         }
-
-    async def get_dataset_details(self, dataset_id: str) -> Optional[Dict[str, Any]]:
-        if "/" not in dataset_id:
-            logger.warning("kaggle: invalid dataset_id format %r", dataset_id)
-            return None
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                r = await client.get(f"{_API_BASE}/datasets/view/{dataset_id}")
-                if r.status_code != 200:
-                    return None
-                return self._format(r.json())
-        except Exception:
-            logger.exception("kaggle get_dataset_details failed")
-            return None
-
-    def close(self):
-        """Nothing to close; AsyncClient is used per-call."""

@@ -1,30 +1,44 @@
 #!/usr/bin/env python3
 """
 Base fetching functionality for RivalSearchMCP.
-Core URL fetching with optimized performance.
+
+`base_fetch_url` takes a URL the server did not choose, so it goes through
+`public_fetch`, which only reaches public internet addresses.
 """
 
-from typing import Optional
-
+from rival_search_mcp.core.fetch.public_fetch import FetchFailed, fetch_public
 from rival_search_mcp.logging.logger import logger
-from rival_search_mcp.utils import get_http_client
+from rival_search_mcp.utils.agents import get_random_user_agent
 
-# Performance configuration
-STREAM_TIMEOUT = 30.0
+FETCH_TIMEOUT = 30.0
 
 
-async def base_fetch_url(url: str) -> Optional[str]:
+async def _fetch_with_plain_client(url: str) -> str | None:
+    try:
+        response = await fetch_public(
+            url, headers={"User-Agent": get_random_user_agent()}, timeout=FETCH_TIMEOUT
+        )
+    except FetchFailed as e:
+        logger.error(f"Failed to fetch {url}: {e}")
+        return None
+    if response.status_code >= 400:
+        logger.error(f"Failed to fetch {url}: HTTP {response.status_code}")
+        return None
+    return response.text
+
+
+async def base_fetch_url(url: str) -> str | None:
     """
     Fetch raw HTML for a URL with caching.
 
-    Delegates to src.utils.scrapling_client.fetch_html — one place in
-    the codebase that knows how to survive Cloudflare / Akamai TLS
-    fingerprinting so Wikipedia / Reddit / major publishers respond
-    200 instead of 403. Falls back to plain httpx only if the
-    Scrapling path fails.
+    Tries the browser-fingerprint client first, then a plain client for the
+    small set of endpoints that prefer one.
 
     Returns:
         HTML content or None if every path failed.
+
+    Raises:
+        BlockedDestination: the URL does not point at the public internet.
     """
     from rival_search_mcp.core.cache.cache_manager import get_cache_manager
     from rival_search_mcp.utils.scrapling_client import fetch_html
@@ -37,58 +51,17 @@ async def base_fetch_url(url: str) -> Optional[str]:
         if cached_content:
             logger.debug(f"Using cached content for {url}")
             return cached_content
-    except Exception as e:
+    except (OSError, EOFError, ValueError) as e:
         logger.debug(f"Cache read failed for {url}: {e}")
 
-    content = await fetch_html(url, timeout=int(STREAM_TIMEOUT))
-    if content:
-        try:
-            await cache_manager.set(cache_key, content, ttl_seconds=3600)
-        except Exception:
-            pass
-        return content
-
-    # httpx fallback: small set of endpoints prefer a plain client.
-    try:
-        client = await get_http_client()
-        response = await client.get(url, timeout=STREAM_TIMEOUT)
-        response.raise_for_status()
-        content = response.text
-        try:
-            await cache_manager.set(cache_key, content, ttl_seconds=3600)
-        except Exception:
-            pass
-        return content
-    except Exception as e:
-        logger.error(f"Failed to fetch {url}: {e}")
+    content = await fetch_html(url, timeout=int(FETCH_TIMEOUT))
+    if not content:
+        content = await _fetch_with_plain_client(url)
+    if not content:
         return None
 
-
-async def stream_fetch(
-    url: str, chunk_size: int = 1024, timeout: float = STREAM_TIMEOUT
-) -> Optional[str]:
-    """
-    Stream fetch content from a URL with timeout.
-
-    Args:
-        url: URL to fetch
-        chunk_size: Size of chunks to read
-        timeout: Request timeout
-
-    Returns:
-        Streamed content or None if failed
-    """
     try:
-        client = await get_http_client()
-        async with client.stream("GET", url, timeout=timeout) as response:
-            response.raise_for_status()
-
-            content = []
-            async for chunk in response.aiter_bytes(chunk_size=chunk_size):
-                content.append(chunk.decode("utf-8", errors="ignore"))
-
-            return "".join(content)
-
-    except Exception as e:
-        logger.error(f"Stream fetch failed for {url}: {e}")
-        return None
+        await cache_manager.set(cache_key, content, ttl_seconds=3600)
+    except (OSError, ValueError) as e:
+        logger.debug(f"Cache write failed for {url}: {e}")
+    return content

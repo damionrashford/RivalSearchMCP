@@ -1,21 +1,24 @@
 """
 Production middleware for RivalSearchMCP.
 
-Two custom middleware classes live here: PerformanceMonitoringMiddleware
-(powers /metrics) and SecurityMiddleware (input validation + IP filtering).
-Everything else in the stack is the FastMCP built-in version -- see
-register_middleware() at the bottom.
+One custom middleware class lives here: PerformanceMonitoringMiddleware
+(powers /metrics). Everything else in the stack is the FastMCP built-in
+version -- see register_middleware() at the bottom.
+
+Which addresses a tool may fetch is not decided here. That check sits in
+rival_search_mcp.core.fetch.public_fetch, next to the request, so it also
+covers redirects.
 """
 
 import logging
+import os
+import tempfile
 import time
 from collections import defaultdict
-from typing import Any, Dict
+from typing import Any
 
-from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_http_request
 from fastmcp.server.middleware import Middleware, MiddlewareContext
-
-_security_middleware = None
 
 
 class PerformanceMonitoringMiddleware(Middleware):
@@ -50,7 +53,7 @@ class PerformanceMonitoringMiddleware(Middleware):
             self.operation_counts[operation] += 1
             raise
 
-    def get_metrics(self) -> Dict[str, Any]:
+    def get_metrics(self) -> dict[str, Any]:
         """Get current performance metrics."""
         metrics = {}
 
@@ -70,68 +73,40 @@ class PerformanceMonitoringMiddleware(Middleware):
         return metrics
 
 
-class SecurityMiddleware(Middleware):
-    """Enhanced middleware for security monitoring and validation."""
+# One instance, kept at module level so the /metrics route can read it.
+performance_monitoring = PerformanceMonitoringMiddleware()
 
-    def __init__(self, block_suspicious_requests: bool = True):
-        self.block_suspicious_requests = block_suspicious_requests
-        self.logger = logging.getLogger("security")
-        from rival_search_mcp.core.security.security import get_security_middleware
 
-        self.security = get_security_middleware()
+# Set by the hosting gateway after it has authenticated the caller. It strips
+# any copy a client sends, so the value can be trusted.
+GATEWAY_ACTOR_HEADER = "horizon-actor"
 
-    def start_cleanup_task(self):
-        """Start cleanup task for rate limiter."""
-        if hasattr(self.security, "start_cleanup_task"):
-            self.security.start_cleanup_task()
 
-    def _is_suspicious(self, context: MiddlewareContext) -> bool:
-        """Check if request contains script/protocol/SQL injection markers.
-        Intentionally narrow -- benign mentions of these strings in a
-        query must not trip the block."""
-        message_str = str(context.message).lower()
-        suspicious_patterns = [
-            "<script",
-            "<iframe",
-            "<object",
-            "<embed",
-            "vbscript:",
-            "data:text/html",
-            "file://",
-            "rm -rf",
-            "drop table",
-            "union select",
-            "eval(",
-            "exec(",
-            "system(",
-            "'; drop",
-            '"; drop',
-            "' or '1'='1",
-        ]
-        return any(pattern in message_str for pattern in suspicious_patterns)
+def caller_identity(context: MiddlewareContext) -> str:
+    """Rate-limit key: who the request came from, as well as that is known.
 
-    async def on_request(self, context: MiddlewareContext, call_next):
-        request_data = {
-            "client_ip": getattr(context, "client_ip", "unknown"),
-            "user_agent": getattr(context, "user_agent", ""),
-            "tool_name": context.method.replace("tools/", "") if context.method else "",
-            "parameters": (
-                getattr(context.message, "params", {}) if hasattr(context.message, "params") else {}
-            ),
-        }
+    In order: the caller the hosting gateway authenticated, when gateway
+    authentication is on; otherwise the network address. Behind a proxy the
+    peer address is the proxy's, so the last entry of X-Forwarded-For is used
+    when present. That entry is written by the proxy nearest this server, so
+    a caller cannot forge it (earlier entries are whatever the caller sent).
 
-        allowed, reason = await self.security.check_request(request_data)
-
-        if not allowed:
-            self.logger.warning(f"Request blocked: {reason}")
-            raise ToolError(f"Request blocked: {reason}")
-
-        if self._is_suspicious(context):
-            self.logger.warning(f"Suspicious pattern detected in request: {context.method}")
-            if self.block_suspicious_requests:
-                raise ToolError("Request blocked due to suspicious content")
-
-        return await call_next(context)
+    The counters live in this process. A host that runs requests on several
+    instances therefore counts per instance; a limit shared by all instances
+    would need storage outside the process.
+    """
+    try:
+        request = get_http_request()
+    except RuntimeError:
+        # stdio transport: a single local client.
+        return "local"
+    actor = request.headers.get(GATEWAY_ACTOR_HEADER, "").strip()
+    if actor:
+        return f"actor:{actor}"
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    if forwarded_for.strip():
+        return forwarded_for.rsplit(",", 1)[-1].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def register_middleware(mcp) -> None:
@@ -158,14 +133,11 @@ def register_middleware(mcp) -> None:
         ErrorHandlingMiddleware as BuiltinErrorHandlingMiddleware,
     )
     from fastmcp.server.middleware.logging import LoggingMiddleware as BuiltinLoggingMiddleware
-    from fastmcp.server.middleware.ping import PingMiddleware
     from fastmcp.server.middleware.rate_limiting import (
         SlidingWindowRateLimitingMiddleware,
     )
     from fastmcp.server.middleware.response_limiting import ResponseLimitingMiddleware
     from fastmcp.server.middleware.timing import TimingMiddleware as BuiltinTimingMiddleware
-
-    security_middleware = SecurityMiddleware(block_suspicious_requests=True)
 
     mcp.add_middleware(
         BuiltinErrorHandlingMiddleware(
@@ -174,13 +146,14 @@ def register_middleware(mcp) -> None:
         )
     )
 
-    mcp.add_middleware(security_middleware)
-
-    # Sliding window so burst traffic can't mask sustained abuse.
+    # Sliding window so burst traffic can't mask sustained abuse. One bucket
+    # per caller address: without get_client_id the limiter uses a single
+    # bucket for everyone, and one busy caller locks all the others out.
     mcp.add_middleware(
         SlidingWindowRateLimitingMiddleware(
             max_requests=100,
             window_minutes=1,
+            get_client_id=caller_identity,
         )
     )
 
@@ -191,14 +164,28 @@ def register_middleware(mcp) -> None:
             FileTreeV1KeySanitizationStrategy,
         )
 
-        cache_dir = Path("/tmp/fastmcp-cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_store = FileTreeStore(
-            data_directory=cache_dir,
-            key_sanitization_strategy=FileTreeV1KeySanitizationStrategy(cache_dir),
-            collection_sanitization_strategy=FileTreeV1CollectionSanitizationStrategy(cache_dir),
-        )
-        caching_kwargs = {"cache_storage": cache_store}
+        # The temp directory is the one place that is writable on every host
+        # this runs on, including the hosted runtime. A fixed name there can
+        # be created first by another local account, which could then read or
+        # replace cached tool results, so the folder is per user and is used
+        # only if this user owns it and nobody else can open it.
+        cache_dir = Path(tempfile.gettempdir()) / f"rivalsearch-response-cache-{os.getuid()}"
+        cache_dir.mkdir(mode=0o700, exist_ok=True)
+        owner = cache_dir.stat()
+        if owner.st_uid == os.getuid() and not owner.st_mode & 0o077:
+            cache_store = FileTreeStore(
+                data_directory=cache_dir,
+                key_sanitization_strategy=FileTreeV1KeySanitizationStrategy(cache_dir),
+                collection_sanitization_strategy=FileTreeV1CollectionSanitizationStrategy(
+                    cache_dir
+                ),
+            )
+            caching_kwargs = {"cache_storage": cache_store}
+        else:
+            logging.getLogger("middleware").warning(
+                "%s is not private to this user; caching tool results in memory", cache_dir
+            )
+            caching_kwargs = {}
     except ImportError:
         caching_kwargs = {}
 
@@ -225,7 +212,7 @@ def register_middleware(mcp) -> None:
         )
     )
 
-    mcp.add_middleware(PerformanceMonitoringMiddleware())
+    mcp.add_middleware(performance_monitoring)
     mcp.add_middleware(BuiltinTimingMiddleware())
     mcp.add_middleware(
         BuiltinLoggingMiddleware(
@@ -241,33 +228,7 @@ def register_middleware(mcp) -> None:
         )
     )
 
-    mcp.add_middleware(PingMiddleware(interval_ms=30_000))
-
-    global _security_middleware
-    _security_middleware = security_middleware
-
     logging.getLogger("middleware").info(
-        "Middleware stack registered: error, security, rate-limit, cache, "
-        "perf, timing, logging, response-limit, ping"
+        "Middleware stack registered: error, rate-limit, cache, "
+        "perf, timing, logging, response-limit"
     )
-
-
-def start_background_tasks():
-    """Start background tasks that require an event loop."""
-    global _security_middleware
-    if _security_middleware:
-        try:
-            # Only start if there's a running event loop
-            import asyncio
-
-            if asyncio.get_running_loop():
-                _security_middleware.start_cleanup_task()
-                logging.getLogger("middleware").info("Security middleware background tasks started")
-            else:
-                logging.getLogger("middleware").info(
-                    "No running event loop, background tasks will start on first request"
-                )
-        except RuntimeError:
-            logging.getLogger("middleware").info(
-                "No running event loop, background tasks will start on first request"
-            )

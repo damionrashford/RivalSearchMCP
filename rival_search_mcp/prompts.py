@@ -3,8 +3,11 @@ Intelligent prompts for RivalSearchMCP.
 Guides users on effective tool usage patterns.
 """
 
+from typing import Annotated
+
 from fastmcp import FastMCP
 from fastmcp.prompts import Message
+from pydantic import Field
 
 
 def register_prompts(mcp: FastMCP):
@@ -153,7 +156,10 @@ Finally, provide:
         return [Message(prompt)]
 
     @mcp.prompt
-    def academic_literature_review(research_question: str, max_papers: int = 10) -> list[Message]:
+    def academic_literature_review(
+        research_question: str,
+        max_papers: Annotated[int, Field(ge=1, le=50)] = 10,
+    ) -> list[Message]:
         """
         Conduct an academic literature review with document analysis.
 
@@ -161,7 +167,7 @@ Finally, provide:
 
         Args:
             research_question: The research question or topic
-            max_papers: Maximum number of papers to review
+            max_papers: Maximum number of papers to review (1-50)
         """
         return [
             Message(

@@ -12,14 +12,17 @@ Each result returned includes title, authors, year, venue
 (container-title), DOI, and citation count when present.
 """
 
-from typing import Any, Dict, List
+from typing import Any
 
 import httpx
 
 from rival_search_mcp.logging.logger import logger
 
+from ...sources import SourceError
+
 _API_BASE = "https://api.crossref.org"
 _POLITE_MAILTO = "research@rivalsearchmcp.com"
+_MAX_PAGE = 100
 
 
 class CrossRefProvider:
@@ -35,36 +38,25 @@ class CrossRefProvider:
             "Accept": "application/json",
         }
 
-    async def search(self, query: str, limit: int = 20, **kwargs: Any) -> List[Dict[str, Any]]:
+    async def search(self, query: str, limit: int = 20, **kwargs: Any) -> list[dict[str, Any]]:
+        """Works matching `query`. Raises SourceError."""
         params = {
             "query": query,
-            "rows": min(limit, 100),
+            "rows": min(limit, _MAX_PAGE),
             "mailto": _POLITE_MAILTO,
         }
-        try:
-            async with httpx.AsyncClient(
-                headers=self.headers, timeout=30.0, follow_redirects=True
-            ) as client:
-                r = await client.get(f"{_API_BASE}/works", params=params)
-                if r.status_code != 200:
-                    logger.warning(
-                        "crossref returned %s (body: %s)",
-                        r.status_code,
-                        r.text[:200],
-                    )
-                    return []
-                items = r.json().get("message", {}).get("items", [])
-                papers = [self._format(w) for w in items[:limit]]
-                logger.info("crossref: %d for %r", len(papers), query)
-                return papers
-        except httpx.HTTPError as e:
-            logger.warning("crossref network error: %s", e)
-            return []
-        except Exception:
-            logger.exception("crossref unexpected error")
-            return []
+        async with httpx.AsyncClient(
+            headers=self.headers, timeout=30.0, follow_redirects=True
+        ) as client:
+            r = await client.get(f"{_API_BASE}/works", params=params)
+            if r.status_code != 200:
+                raise SourceError(f"HTTP {r.status_code}")
+            items = r.json()["message"]["items"]
+            papers = [self._format(w) for w in items[:limit]]
+            logger.info("crossref: %d for %r", len(papers), query)
+            return papers
 
-    def _format(self, work: Dict[str, Any]) -> Dict[str, Any]:
+    def _format(self, work: dict[str, Any]) -> dict[str, Any]:
         # CrossRef title + container-title are lists of strings; take first.
         title_list = work.get("title") or []
         title = title_list[0] if title_list else ""
@@ -105,6 +97,3 @@ class CrossRefProvider:
             "type": work.get("type", ""),
             "source": "crossref",
         }
-
-    def close(self):
-        """Nothing to close; AsyncClient is used per-call."""

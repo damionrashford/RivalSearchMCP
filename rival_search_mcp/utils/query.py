@@ -97,7 +97,6 @@ _STOP_WORDS: frozenset[str] = frozenset(
         "shall",
         "get",
         "got",
-        "go",
         "going",
         "come",
         "came",
@@ -111,7 +110,6 @@ _STOP_WORDS: frozenset[str] = frozenset(
         "look",
         "not",
         "no",
-        "nor",
         "just",
         "also",
         "too",
@@ -155,15 +153,23 @@ _STOP_WORDS: frozenset[str] = frozenset(
 )
 
 
+# Punctuation that belongs to the sentence, not to the word. "#" and "+" stay,
+# for names such as C# and C++.
+_EDGE_PUNCTUATION = "?!.,;:\"'()[]{}<>“”‘’"
+
+
+def _bare(word: str) -> str:
+    return word.strip(_EDGE_PUNCTUATION).lower()
+
+
 def query_keywords(query: str, min_length: int = 5) -> frozenset[str]:
     """Non-stop words from query at or above min_length chars, lowercase.
 
     Used for result relevance gating — short generic words (e.g. "home", "data")
     match too broadly to be useful as overlap signals.
     """
-    return frozenset(
-        w.lower() for w in query.split() if len(w) >= min_length and w.lower() not in _STOP_WORDS
-    )
+    words = (_bare(w) for w in query.split())
+    return frozenset(w for w in words if len(w) >= min_length and w not in _STOP_WORDS)
 
 
 def normalize_search_query(query: str, max_terms: int = 4) -> str:
@@ -172,7 +178,7 @@ def normalize_search_query(query: str, max_terms: int = 4) -> str:
     if len(words) <= max_terms:
         return query
 
-    key_terms = [w for w in words if w.lower() not in _STOP_WORDS and len(w) > 2]
+    key_terms = [w for w in words if _bare(w) not in _STOP_WORDS and any(c.isalnum() for c in w)]
     if not key_terms:
         return " ".join(words[:max_terms])
 
