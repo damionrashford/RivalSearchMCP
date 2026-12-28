@@ -69,11 +69,20 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Install dependencies
-        run: uv sync --extra dev
+      # The host installs requirements.txt and copies the code in, so the
+      # package itself is not installed. This job does the same.
+      - name: Check requirements.txt matches uv.lock
+        run: |
+          uv export --format requirements-txt --no-dev --no-hashes --no-emit-project -o requirements.txt --quiet
+          git diff --exit-code requirements.txt
+
+      - name: Install dependencies as the host does
+        run: |
+          uv venv --python 3.12
+          uv pip install -r requirements.txt
 
       - name: Inspect server (protocol view)
-        run: uv run fastmcp inspect --format mcp -o manifest.json
+        run: .venv/bin/fastmcp inspect --format mcp -o manifest.json server.py:app
 
       - name: Upload manifest artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

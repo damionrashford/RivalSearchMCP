@@ -4,12 +4,12 @@ RivalSearchMCP server: web research and content discovery over MCP.
 """
 
 import os
-from importlib.metadata import version
 from pathlib import Path
 
 from fastmcp import FastMCP
 from fastmcp.skills.provider import SkillsDirectoryProvider
 
+from rival_search_mcp import __version__
 from rival_search_mcp.logging.logger import logger
 from rival_search_mcp.middleware import register_middleware
 from rival_search_mcp.middleware.cors_validation import CORSOriginValidationMiddleware
@@ -72,7 +72,7 @@ with worked research workflows.
 app = FastMCP(
     name="RivalSearchMCP",
     instructions=SERVER_INSTRUCTIONS,
-    version=version("rivalsearchmcp"),
+    version=__version__,
     website_url="https://rivalsearchmcp.com",
     providers=[SkillsDirectoryProvider(SKILLS_DIR)],
     on_duplicate="error",

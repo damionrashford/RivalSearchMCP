@@ -92,7 +92,7 @@ tests/                        offline tests at the top level, live tests in test
 | `LOG_FILE` | none | Path of a file to also write logs to, for local debugging. Leave unset on the host: only its temp folder is writable and nothing there survives a request |
 | `ALLOWED_ORIGINS` | none | Extra browser origins allowed to call the server, comma-separated |
 
-The hosting platform reads `fastmcp.json` for the Python version and dependencies (`uv.lock`) and ignores the rest of its `deployment` block.
+The hosted server builds on Python 3.12 with `uv pip install -r requirements.txt` and copies the code in. The package itself is not installed there, so code must not read its own package metadata. After changing `uv.lock`, regenerate `requirements.txt` with the command in its first lines; CI fails when the two differ.
 
 ## Security
 

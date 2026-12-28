@@ -9,16 +9,15 @@ environment, and a failure is logged, not returned.
 
 import time
 from datetime import datetime
-from importlib.metadata import version
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
+from rival_search_mcp import __version__
 from rival_search_mcp.logging.logger import logger
 from rival_search_mcp.middleware.middleware import performance_monitoring
 
 SERVER_NAME = "RivalSearchMCP"
-SERVER_VERSION = version("rivalsearchmcp")
 
 _started_at = time.monotonic()
 
@@ -48,7 +47,7 @@ def register_custom_routes(mcp):
         return JSONResponse(
             {
                 "name": SERVER_NAME,
-                "version": SERVER_VERSION,
+                "version": __version__,
                 "status": "operational",
                 "timestamp": datetime.now().isoformat(),
                 "uptime_seconds": round(time.monotonic() - _started_at),
@@ -78,7 +77,7 @@ def register_custom_routes(mcp):
             {
                 "name": SERVER_NAME,
                 "description": "Web research and content discovery MCP server",
-                "version": SERVER_VERSION,
+                "version": __version__,
                 "license": "MIT",
                 "tools": tool_names,
                 "endpoints": {
